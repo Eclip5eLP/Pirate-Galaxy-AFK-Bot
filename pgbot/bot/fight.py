@@ -23,7 +23,7 @@ class FightMixin:
         if self.seek is None or self._off_focus(unit):
             return False
         name = assets.display_name(unit.desc or unit.name)
-        if self._seek_name_match(name, unit.level):
+        if self._seek_name_match(name, unit.level, unit):
             return True
         # The spawner of a sought spawned unit (Harvester for Interceptors, Mender for Attack Drones): the sought ones
         # only appear once it is attacked. At the sought levels: the spawned units come at their spawner's level (a
@@ -40,16 +40,41 @@ class FightMixin:
         return self._seek_name_match(name, level) or (bool(self.seek.get("spawners")) and myzen.enemy_matches(
             name, level, self.seek["spawners"], self.seek["levels"]))
 
-    def _seek_name_match(self, name, level):
+    def _seek_name_match(self, name, level, unit=None):
         """A sought name at a level one of its own blueprints drops at (seek["name_levels"]; the plan's whole range
         when not given). Mars, 2026-11-21: with one range R45-50 for all, the bot fought ~150 R45-49 Menders in a
-        night for two blueprints that only R50 Menders drop."""
-        per = self.seek.get("name_levels")
+        night for two blueprints that only R50 Menders drop. With a unit, also the site's tags on the drop
+        (_drop_conditions_met); a learned type (no unit) is not held to them."""
+        per = self.seek.get("name_levels") or {}
         exact = self.seek.get("exact", True)
-        if not per:
-            return myzen.enemy_matches(name, level, self.seek["names"], self.seek["levels"], exact=exact)
+        conditions = self.seek.get("name_conditions") or {}
         return any(myzen.enemy_matches(name, level, [wanted], per.get(wanted, self.seek["levels"]), exact=exact)
+                   and (unit is None or self._drop_conditions_met(unit, conditions.get(wanted)))
                    for wanted in self.seek["names"])
+
+    def _drop_conditions_met(self, unit, conditions):
+        """The site's tags on a sought drop (myzen.drop_conditions; user, 2026-11-22): "commander" = squad leaders
+        only (engine alien_engine_commander.cfg, the green trail), "ds" / "non_ds" = in / outside a Death Squad,
+        "lz" / "not_lz" = in / outside the enemy's area nearest the landing point."""
+        if not conditions:
+            return True
+        if "commander" in conditions and not unit.commander:
+            return False
+        if conditions & {"ds", "non_ds"}:
+            in_ds = unit.unit_id in (getattr(self, "ds_unit_ids", None) or set())
+            if ("ds" in conditions) != in_ds:
+                return False
+        if conditions & {"lz", "not_lz"}:
+            at_lz = self._at_landing_zone(unit)
+            if at_lz is not None and ("lz" in conditions) != at_lz:
+                return False
+        return True
+
+    def _at_landing_zone(self, unit):
+        """True if the unit is in its kind's site area nearest the planet's landing point; None if not known."""
+        planet = getattr(self, "here_planet", None)
+        name = assets.display_name(unit.desc or unit.name)
+        return myzen.at_landing_zone(planet, name, unit.x, unit.y) if planet and name else None
 
     def _ignored(self, unit):
         """On the ignore list. The list holds only in Park, Park & Patrol and Wander; the other modes skip a listed
@@ -70,6 +95,8 @@ class FightMixin:
             return True
         if self._listed_avoid(unit):
             return False  # on the danger list: no fight is started on it (it is fought when it attacks)
+        if cfg.mode == "stash":
+            return False  # only what attacks is fought (user, 2026-12-17: "only fighting off enemies they must")
         if self.seek is not None and self._seek_match(unit):
             return True  # also a Harvester in lower level mode when its Interceptors are sought
         if self.caution == "lower" and any(w in (unit.desc or unit.name or "").lower() for w in LOWER_SKIP_NAMES):
@@ -257,6 +284,7 @@ class FightMixin:
         self.status = f"Fighting {label}"
         self.last_fight_time = time.monotonic()
         if selected is None or selected.unit_id != current.unit_id:
+            self._fire_count("selecting the target")
             if not self._select(world, current, button="right"):
                 return  # not clickable yet (off screen and off the minimap)
             time.sleep(0.4)
@@ -366,7 +394,8 @@ class FightMixin:
                 # Untried skills first (they need samples), then by measured effect per energy.
                 ordered.sort(key=lambda s: (scores[id(s)] is not None, -(scores[id(s)] or 0.0)))
             wanted += [skill for skill in ordered if skill.ready and not self._running(skill)
-                       and target.distance <= (skill.range or 3000) and self._deploy_ok(world, skill, target) is not False]
+                       and target.distance <= (skill.range or 3000) and self._deploy_ok(world, skill, target) is not False
+                       and self._strike_ok(world, skill, target)]
             group = [etype_of(u) for u in self._enemy_units(world) if self._attacking(world, u)
                      or u.unit_id == target.unit_id]
             for skill in buffs:
@@ -384,12 +413,16 @@ class FightMixin:
         if wanted:
             if now < self.gcd_until or now < self.cast_until:
                 self._fire_note(f"holding for {wanted[0].desc or wanted[0].hotkey} (cooldown)")
+                self._fire_count("held for a skill (global cooldown)" if now < self.gcd_until
+                                 else "held for a skill (cast)")
                 return False  # hold the blaster until the skill can go
             skill = wanted[0]
             if not self._skill(skill):
                 self._fire_note(f"{skill.desc or skill.hotkey} wanted but not pressed (repair cast "
                                 f"{self.repair_cast}, active {skill.is_active}); blaster held")
+                self._fire_count("skill press refused")
                 return False
+            self._fire_count("skill " + (skill.hotkey or "?"))
             if True:  # pressed
                 self.last_skill_press = now
                 self._learn(lambda l: l.pressed(skill))
@@ -419,11 +452,39 @@ class FightMixin:
             if pressed:
                 self.last_press = now
                 self._learn(lambda l: l.skill_pressed(blaster, target))
+            self._fire_count("blaster shot" if pressed else "blaster press refused")
             return pressed
         self._fire_note(f"blaster not fired: ready {getattr(blaster, 'ready', None)}, distance {target.distance:.0f} "
                         f"/ range {getattr(blaster, 'range', None)}, hold {self.weapon_hold - now:.1f} s, cast "
                         f"{self.cast_until - now:.1f} s")
+        if blaster is None:
+            self._fire_count("no blaster")
+        elif not blaster.ready:
+            self._fire_count("blaster cooling down")
+        elif target.distance > (blaster.range or 3000):
+            self._fire_count("target out of range")
+        elif now < self.cast_until:
+            self._fire_count("held: cast")
+        else:
+            self._fire_count("held after a skill" if not self.repair_wanted else "held for the repair")
         return False
+
+    def _fire_count(self, reason):
+        """Per-tick fire accounting for the fight summary (farm._fire_summary; user, 2026-11-23: why is the blaster
+        held back?)."""
+        stats = self.__dict__.setdefault("fire_stats", {})
+        stats[reason] = stats.get(reason, 0) + 1
+        self.fire_counted = True
+
+    def _strike_ok(self, world, skill, target):
+        """High level farming saves the Orbital Strike (cooldown 30.5 s) for groups: fired on a lone Pyro, it was on
+        cooldown when the 7-enemy group came 8 s later, and the ship died (Earth 2026-11-22 13:31, 14:35; user: one
+        strike clears most of a group). Other modes, other skills: always OK."""
+        if self.caution != "high" or "orbitalstrike" not in (skill.desc or ""):
+            return True
+        near = sum(1 for u in self._enemy_units(world)
+                   if math.hypot(u.x - target.x, u.y - target.y) < OWN_STRIKE_AREA)
+        return near >= OWN_STRIKE_MIN_ENEMIES
 
     def _fire_note(self, text):
         """Why no key was pressed (2026-11-19 Technatoria: 3 min in a fight without a shot and nothing logged), at
@@ -679,9 +740,10 @@ class FightMixin:
     def _path_zones(self, world, exclude=(), margin=True):
         """Aggro zones that routes, patrol points and firing spots keep out of. None in high level mode: the ship
         outlevels everything, so enemies on the way are just fought (user, 2026-11-17: the bot failed to find paths
-        on Baumar because it routed around every enemy). Escapes and take-off clearance still use _aggro_zones."""
+        on Baumar because it routed around every enemy); only Stash Finder then keeps clear of the "Dangerous enemies"
+        (stash._danger_zones). Escapes and take-off clearance still use _aggro_zones."""
         if self.caution == "high":
-            return []
+            return self._danger_zones(world, exclude) if self.config.mode == "stash" else []
         return self._aggro_zones(world, exclude, margin)
 
     def _firing_spot(self, world, target, standoff):

@@ -9,6 +9,11 @@ from .constants import *  # noqa: F401,F403
 from .util import _load_state, _save_state
 
 
+def _sane_pitch_rate(rate):
+    """Degrees per dragged pixel within the plausible range (measured 0.07-0.24 when the camera moved only by the drag)."""
+    return isinstance(rate, (int, float)) and 0.05 <= rate <= 0.4
+
+
 class CameraMixin:
     def _camera_distance(self):
         camera = self._camera()
@@ -84,20 +89,33 @@ class CameraMixin:
 
     # Screen geometry ----------------------------------------------------------------------------------------
 
-    def _point(self, spec, row=0):
-        self.input.refresh()
-        game = self.input.game
-        horizontal, dx, vertical, dy = spec
-        x = {"centre": game.width / 2, "right": game.width, "left": 0}[horizontal] + dx
-        y = {"bottom": game.height, "top": 0, "middle": game.height / 2}[vertical] + dy + row * STARMAP_ROW_STEP
-        return x, y
-
     def _clickable(self, x, y):
+        """A point of the 3D view a world click may go to: inside the window and on no shown UI panel (memory), nor at
+        its very edge: 570.6 was outside the message bar at 571 and rounded onto it, 6 s of lost clicks (2026-12-17)."""
         game = self.input.game
-        if not (40 < x < game.width - 40 and SAFE_MARGIN_TOP < y < game.height - SAFE_MARGIN_BOTTOM):
+        if not (UI_EDGE < x < game.width - UI_EDGE and UI_EDGE < y < game.height - UI_EDGE):
             return False
-        chat_w, chat_h = CHAT_AREA
-        return not (x < chat_w and y > game.height - chat_h)
+        return not any(panel.contains(x, y, UI_PANEL_MARGIN) for panel in self._ui_cover())
+
+    def _ui_cover(self):
+        """Rectangles of the shown UI panels (game/ui.py: the top-level widgets and their shown children: HUD bars,
+        chat, minimap, open windows), read again after UI_COVER_S. Markers drawn into the world ("focus.png_1") are
+        not panels."""
+        now = time.monotonic()
+        cached = getattr(self, "ui_cover", None)
+        if cached is not None and now - cached[0] < UI_COVER_S:
+            return cached[1]
+        rects = []
+        try:
+            for root in self.ui.roots():
+                if root.shown and ".png" not in root.name:
+                    rects.append(root)
+                    rects.extend(c for c in self.ui.children(root) if c.shown and c.w and c.h)
+        except Exception as error:
+            self._debug(f"UI cover read failed: {type(error).__name__}: {error}")
+            rects = cached[1] if cached is not None else []
+        self.ui_cover = (now, rects)
+        return rects
 
     def _project(self, x, y, height):
         camera = self._camera()
@@ -150,7 +168,8 @@ class CameraMixin:
             return False
         rate = self._pitch_rate
         if rate is None:
-            rate = self._pitch_rate = _load_state().get("camera_pitch_per_px") or CAMERA_PITCH_PER_PX
+            saved = _load_state().get("camera_pitch_per_px")
+            rate = self._pitch_rate = saved if _sane_pitch_rate(saved) else CAMERA_PITCH_PER_PX
         pixels = max(-200.0, min(200.0, degrees / rate))
         if abs(pixels) < 4:
             return False
@@ -167,10 +186,14 @@ class CameraMixin:
             moved = self._camera_pitch(after) - before
             if abs(moved) >= 2.0:
                 measured = moved / pixels
-                if measured * rate < 0 or abs(measured - rate) > 0.02:
+                if abs(measured - rate) > 0.02:
                     self._debug(f"camera tilt: {measured:.3f} deg/px measured ({moved:+.1f} deg for {pixels:+.0f} px)")
-                self._pitch_rate = measured if measured * rate < 0 else (rate * 3 + measured) / 4
-                _save_state({"camera_pitch_per_px": round(self._pitch_rate, 4)})
+                # Dragging down always tilts steeper. A measurement against that (or far off) is the camera moving on
+                # its own (terrain push, landing camera): one such reading (-0.027, Earth 15:48:11) was taken as the
+                # new rate, every later tilt went the wrong way, and the ship stood in a pocket for 10 min (2026-11-23).
+                if _sane_pitch_rate(measured):
+                    self._pitch_rate = (rate * 3 + measured) / 4
+                    _save_state({"camera_pitch_per_px": round(self._pitch_rate, 4)})
         return True
 
     def _tilt_for_view(self, camera, reason):
@@ -287,7 +310,12 @@ class CameraMixin:
         return pixel if pixel and self._clickable(*pixel) else None
 
     def _minimap_pixel(self, world, unit):
-        left, top = self._point(MINIMAP)
-        x = left + MINIMAP_SIZE / 2 + (unit.x - world.x) * MINIMAP_SIZE / 10000
-        y = top + MINIMAP_SIZE / 2 + (unit.y - world.y) * MINIMAP_SIZE / 10000
+        """Where a unit is on the HUD minimap (Minimap widget, 10,000 world units across), or None while it is not
+        shown."""
+        minimap = self.ui.find("Minimap")
+        if minimap is None:
+            return None
+        x = minimap.x + minimap.w / 2 + (unit.x - world.x) * minimap.w / MINIMAP_RANGE
+        y = minimap.y + minimap.h / 2 + (unit.y - world.y) * minimap.h / MINIMAP_RANGE
         return x, y
+

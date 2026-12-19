@@ -91,11 +91,17 @@ class DangerMixin:
         levels = sorted(level for _, level in self.level_samples)
         caution = self.caution
         forced = (cfg.farming_mode or "auto").strip().lower()
+        if cfg.mode == "stash":
+            # No dodging of squads, respawns or aggro ranges, whatever the levels: the lower modes flew around every
+            # enemy and fled again and again from three Sentinels respawning in the only passage (2026-12-17). The
+            # way to the stash has its own rules (stash._stash_dash).
+            forced = "high"
         if forced in MODE_NAMES:
             # Set by the user (setting "Farming mode"; 2026-11-16: test lower level mode on Earth in Unrest).
             if caution != forced or not self._forced_logged:
                 self._forced_logged = True
-                self._log("info", f"{MODE_NAMES[forced]} (set in the settings)")
+                why = "Stash Finder" if cfg.mode == "stash" else "set in the settings"
+                self._log("info", f"{MODE_NAMES[forced]} ({why})")
             caution = forced
         elif levels and world.ship_level:
             gap = world.ship_level - levels[len(levels) // 2]
@@ -179,14 +185,15 @@ class DangerMixin:
                 return True
         return False
 
-    def _death_squads(self, world, enemies, routes):
+    def _death_squads(self, world, enemies, routes, every_level=False):
         """Ids of the units of Death Squads in view: a unit named Custodian (the leader) with a Resurrector and at
         least DS_MIN_SIZE units in all within DS_RADIUS of it; on a planet with site patrol routes, the leader on one.
-        Not when the ship is far enough ahead of their level (danger tier gap)."""
+        Not when the ship is far enough ahead of their level (danger tier gap), unless every_level (blueprint drops
+        tagged "DS only" / "non-DS only" on the site, which hold at any level)."""
         found = set()
         for leader in enemies:
             name = assets.display_name(leader.desc or leader.name) or ""
-            if "custodian" not in name.lower() or self._outclassed(world, leader.level):
+            if "custodian" not in name.lower() or (not every_level and self._outclassed(world, leader.level)):
                 continue
             group = [v for v in enemies if math.hypot(v.x - leader.x, v.y - leader.y) < DS_RADIUS]
             if len(group) < DS_MIN_SIZE or not any(
@@ -196,6 +203,21 @@ class DangerMixin:
                 continue
             found |= {v.unit_id for v in group}
         return found
+
+    def _update_ds_units(self, world):
+        """self.ds_unit_ids: Death Squad units in view at any level, for blueprint drops the site tags "DS only" or
+        "non-DS only" (Sol Solace Resurrect Materializer: Resurrectors outside Death Squads; user, 2026-11-22). Only
+        while such a drop is sought; kept apart from the danger tracking, which High level farming switches off."""
+        self.here_planet = assets.display_name(world.current_planet) or world.planet_map  # for fight._at_landing_zone
+        conditions = (getattr(self, "seek", None) or {}).get("name_conditions") or {}
+        if not any(c & {"ds", "non_ds"} for c in conditions.values()):
+            self.ds_unit_ids = set()
+            return
+        planet = self.here_planet
+        routes = self.site_routes.get(planet)
+        if routes is None and planet:
+            routes = self.site_routes[planet] = SiteRoutes(myzen.death_squad_cells(planet))
+        self.ds_unit_ids = self._death_squads(world, self._enemy_units(world), routes, every_level=True)
 
     def _moving_squads(self, world, enemies, visible, now):
         """Ids of enemies that fly as a squad: SQUAD_MOVE_GROUP or more within SQUAD_MOVE_R of each other, all moving
@@ -239,6 +261,7 @@ class DangerMixin:
         DANGER_MEMORY_S later; positions follow the members while they are visible."""
         cfg = self.config
         now = time.monotonic()
+        self._update_ds_units(world)
         # High level farming dodges nothing (user, 2026-11-17: the ship outlevels them; Molikar R40-44 at level 60
         # still "kept away" from squads because the level 43-44 enemies are Sol, not a system behind).
         if not cfg.avoid_dangers or self.caution == "high":

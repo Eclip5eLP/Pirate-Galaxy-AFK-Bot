@@ -116,6 +116,8 @@ class LearningMixin:
             return by_setting
         if not (risk or pulls).known(etype_of(unit)):
             return by_setting
+        if self.caution == "high":
+            return by_setting  # High level farming: no "predicted too costly" fights held back (user, 2026-11-22)
         group = [etype_of(u) for u in self._pull_group(world, unit)] + [etype_of(u) for u in attackers]
         ok = self._learn(lambda l: l.fight_ok(group, hull, self.eff_retreat_below + LEARN_SAFE_MARGIN, self.caution))
         if ok is False and risk is not None:

@@ -11,6 +11,10 @@ from .constants import *  # noqa: F401,F403
 from .util import _load_state, _save_state, _same_place, StopBot
 
 
+CONDITION_TEXT = {"commander": "squad leaders only", "ds": "in Death Squads only", "non_ds": "outside Death Squads",
+                  "lz": "at the landing zone only", "not_lz": "away from the landing zone"}
+
+
 class BPCompletionMixin:
     # BP Completion -------------------------------------------------------------------------------------------
 
@@ -48,7 +52,8 @@ class BPCompletionMixin:
             self._log("info", "Saved blueprint progress holds wrong part counts; reading it in the hangar again")
         # Only the same pilot's progress (Settings: Pilot to log in; saves without a row are from row 1).
         same_pilot = int(saved.get("pilot_row") or 1) == int(getattr(self.config, "pilot_row", 1) or 1)
-        if saved.get("system") == system and age < BP_REUSE_S and saved.get("found") and saved.get("templates")                 and not polluted and same_pilot:
+        if saved.get("system") == system and age < BP_REUSE_S and saved.get("found") and saved.get("templates") \
+                and not polluted and same_pilot:
             for key, value in saved["found"].items():
                 template_id = int(key) if key.lstrip("-").isdigit() else key
                 self.blueprints.found[template_id] = max(self.blueprints.found.get(template_id) or 0, value)
@@ -149,7 +154,19 @@ class BPCompletionMixin:
         wants = bpplan.seek_wants(entries, planet)
         self.seek = {"names": names, "levels": levels, "exact": all(myzen.normalize(n) in exact_known for n in names),
                      "spawners": myzen.spawners(names, exact_known), "wants": wants,
-                     "name_levels": bpplan.name_levels(wants)}
+                     "name_levels": bpplan.name_levels(wants), "name_conditions": bpplan.name_conditions(wants)}
+        tagged = {name: sorted(c) for name, c in self.seek["name_conditions"].items()}
+        unknown = sorted({c for w in wants for cs in (w.get("conditions") or {}).values() for c in cs
+                          if c.startswith("?")})
+        if (tagged, unknown) != bp.get("conditions_logged"):
+            bp["conditions_logged"] = (tagged, unknown)
+            if tagged:
+                self._log("info", f"BP Completion {planet}: only some enemies drop: "
+                                  + "; ".join(f"{n}: {', '.join(CONDITION_TEXT.get(c, c) for c in cs)}"
+                                              for n, cs in sorted(tagged.items())))
+            if unknown:
+                self._log("warning", f"BP Completion {planet}: site drop tags not understood (ignored): "
+                                     f"{', '.join(unknown)}")
         here = assets.display_name(world.current_planet)
         if bp["planet"] != planet:
             started = sum(1 for e in plan["missing"] if e["progress"][0] > 0)
@@ -159,7 +176,10 @@ class BPCompletionMixin:
         if bp["planet"] != planet:
             _save_state({"bp_planet": {**(_load_state().get("bp_planet") or {}), bp["system"]: planet}})
         bp["planet"] = planet
-        if myzen.normalize(planet) == myzen.normalize(here):
+        if self.energy_trip is not None:
+            self.energy_trip["destination"] = planet  # on the Terasa trip: where it goes back to
+            return
+        if _same_place(here, planet):
             self.destination = here
             self.home_planet = world.current_planet
         else:
@@ -204,13 +224,13 @@ class BPCompletionMixin:
         (Gemini Starbase, Kalabesh). Sets bp_hangar_target and the destination, or gives up."""
         known = self._hangar_orbits()
         at_fallback = target in HANGAR_FALLBACKS
-        here_name = myzen.normalize(assets.display_name(here) or "")
+        here_name = myzen.place_key(assets.display_name(here) or "")
         site = myzen.hangars(system) if system else []
         if site and not at_fallback:
             # The site lists the places with a hangar (user, 2026-11-17): only those, ones already visited first.
-            places = [n for n in site if myzen.normalize(n) != here_name and n not in self.bp_hangars_tried]
-            visited = {myzen.normalize(assets.display_name(z)) for z in known["yes"]}
-            places.sort(key=lambda n: myzen.normalize(n) not in visited)
+            places = [n for n in site if myzen.place_key(n) != here_name and n not in self.bp_hangars_tried]
+            visited = {myzen.place_key(assets.display_name(z)) for z in known["yes"]}
+            places.sort(key=lambda n: myzen.place_key(n) not in visited)
             if places:
                 self.bp_hangars_tried.add(places[0])
                 self._hangar_trip(places[0])

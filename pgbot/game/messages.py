@@ -22,6 +22,9 @@ PICKUP_PATTERNS = (
 IGNORED = (re.compile(r"^Energy reloaded", re.I), re.compile(r"Energy Orb", re.I), re.compile(r"^Current energy", re.I))
 
 
+SHORTER_READS = 3  # a shorter list is a new one (zone loaded) once it was read this often in a row
+
+
 @dataclass(frozen=True)
 class Message:
     text: str
@@ -61,11 +64,18 @@ class MessageWatcher:
 
     def __init__(self):
         self._previous = None
+        self._shorter = 0  # reads in a row with fewer messages than before
 
     def new_messages(self, texts):
         """texts: newest first. Returns new Message objects, oldest first."""
         if self._previous is None:
             self._previous = list(texts)
+            return []
+        # For every message the client clears its list and fills it again (class_1096). Read in between, it was empty or
+        # partly filled, and at the next read every old message counted as new: 13 old distances of the Locator Drone
+        # turned the ship around (2026-12-17 22:20:33). Fewer messages than before count only when they stay.
+        self._shorter = self._shorter + 1 if len(texts) < len(self._previous) else 0
+        if 0 < self._shorter < SHORTER_READS:
             return []
         new = []
         if self._previous:

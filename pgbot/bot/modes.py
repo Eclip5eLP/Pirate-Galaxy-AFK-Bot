@@ -20,30 +20,33 @@ class ModesMixin:
         """True for the planet the bot should be on (start planet, or the Seek Blueprint destination). orbit: `planet`
         names an orbit or starmap entry, which for a zone sharing another planet's orbit (Earth in Unrest) is that
         planet's ("Sol3")."""
+        # `planet` may be a zone id or a display name (a starmap row's caption, game/ui.py).
         home = self._home_zone()
         if orbit and home in SHARED_ORBIT:
-            return planet == SHARED_ORBIT[home][0]
+            return _same_place(planet, assets.display_name(SHARED_ORBIT[home]))
         if self.destination:
             return _same_place(planet, self.destination)
-        return planet == self.home_planet
+        return bool(self.home_planet) and _same_place(planet, assets.display_name(self.home_planet))
 
     def _home_zone(self):
         """Internal id of the home zone when it shares an orbit (from the destination's display name too), else the
         home planet."""
         if self.destination:
-            wanted = myzen.normalize(self.destination)
-            zones = list(SHARED_ORBIT) + [orbit for orbit, _ in SHARED_ORBIT.values()]
-            return next((z for z in zones if myzen.normalize(assets.display_name(z)) == wanted), None)
+            wanted = myzen.place_key(self.destination)
+            zones = list(SHARED_ORBIT) + list(SHARED_ORBIT.values())
+            return next((z for z in zones if myzen.place_key(assets.display_name(z)) == wanted), None)
         return self.home_planet
 
     def _land(self):
-        """F6 lands; in an orbit shared by two zones the game first asks which ("Choose a zone"): click home's card,
-        or the other one's when home is the plain planet (Earth itself)."""
+        """F6 lands; in an orbit shared by two zones the game first opens its Landing window (zone_selection_window:
+        a card per zone, "<prefix>ZoneSelectionName" and its "...ZoneSelectionButtonMain"): home's card is clicked by
+        its name, read from memory (game/ui.py)."""
         home = self._home_zone()
-        card = SHARED_ORBIT[home][1] if home in SHARED_ORBIT else None
-        if card is None and any(orbit == home for orbit, _ in SHARED_ORBIT.values()):
-            card = "left"  # the plain planet (Earth) is the left card
+        shared = home in SHARED_ORBIT or home in SHARED_ORBIT.values()
+        card_name = assets.display_name(home) if shared else None
+        said = None
         for attempt in range(3):
+            said = self._close_message() or said
             self._key("F6")
             deadline = time.monotonic() + LANDING_WAIT_S
             clicked = False
@@ -54,11 +57,22 @@ class ModesMixin:
                     self._wait(lambda w: w.zone == "planet", self.config.zone_timeout_s, "planet")
                     self.zone_since = time.monotonic()
                     return
-                if card and not clicked and self._ui_shows("landing_choose_zone"):
-                    self._log("info", f"Landing: choosing {self._home_name()} ({card} card)")
-                    self._click(LANDING_CARD[card])
+                if card_name and not clicked and self.ui.find("ZoneSelectionWindow") is not None:
+                    card = self._ui_wait(lambda: self._zone_card(card_name))  # captions fill a moment later
+                    if card is None:
+                        raise self._ui_fail(f"no '{card_name}' card in the Landing window")
+                    self._log("info", f"Landing: choosing {card_name}")
+                    self._click_widget(card)
                     clicked = True
-        raise self._fail("F6-no-planet", "F6 did not lead to the planet")
+        said = self._close_message() or said
+        raise self._ui_fail("F6 did not lead to the planet" + (f" (the game says '{said}')" if said else ""))
+
+    def _zone_card(self, name):
+        """The Landing window's card button for the zone with this display name, or None."""
+        for label in self.ui.find_end("ZoneSelectionName"):
+            if myzen.place_key(label.caption) == myzen.place_key(name):
+                return self.ui.sibling(label, "ZoneSelectionName", "ZoneSelectionButtonMain")
+        return None
 
     @staticmethod
     def _is_starbase(world):
@@ -88,6 +102,9 @@ class ModesMixin:
             # The farm spot is where the mode is chosen: the bot flew back across the map to its start spot when
             # switched to Park mid-run (user, 2026-11-11).
             self.patrol_centre = (world.x, world.y)
+        if cfg.mode != "stash":  # back in Stash Finder later, only new drone reports count
+            self.stash_watcher = None
+            self.stash_search.reset()
         label = dict((k, name) for k, name, _ in MODES).get(cfg.mode, cfg.mode)
         if cfg.mode == "seek_enemy":
             names = [n.strip() for n in cfg.seek_enemies.split(",") if n.strip()]
@@ -104,6 +121,10 @@ class ModesMixin:
             return
         elif cfg.mode == "bp_completion":
             self._setup_bp(world)
+            return
+        elif cfg.mode == "stash":
+            self._setup_stash()
+            self._log("info", f"Mode: {label}")
             return
         elif cfg.mode == "seek_blueprint":
             label += f": {cfg.seek_blueprint}"
@@ -151,10 +172,10 @@ class ModesMixin:
         if not drops:
             raise StopBot(f"No enemy drop known for '{cfg.seek_blueprint}'")
         here_name = assets.display_name(world.current_planet)
-        here = myzen.normalize(here_name)
+        here = myzen.place_key(here_name)
         system = self._system_of(world.current_planet)
         # Prefer drops on this planet, then on another planet of this star system, then anywhere (star gates).
-        local = [d for d in drops if any(myzen.normalize(p) == here for p in d["planets"])]
+        local = [d for d in drops if any(myzen.place_key(p) == here for p in d["planets"])]
         in_system = [d for d in drops if any(myzen.planet_system(p) == system for p in d["planets"]
                                              if myzen.planet_info(p))]
         anywhere = [d for d in drops if any(myzen.planet_info(p) and myzen.planet_system(p) not in NO_GATE_SYSTEMS
@@ -211,69 +232,57 @@ class ModesMixin:
         return ships.hangar_ship_list(self.jvm, lambda pattern, offset: book._scan(self.jvm, pattern, offset))
 
     def _switch_ship(self, world):
-        """In a hangar: open the ship list, scroll to the wanted ship's row and click it; checked in memory."""
+        """In a hangar: the HANGAR tab's ship list (its left entry 0), the wanted ship's row selected by its
+        "ship_<y>_ItemButtonMain" (never "...ItemButtonAux1"), all found in memory (game/ui.py). The rows are in the
+        client's getShipsInfoList order, the order of game/ships.py's list (row names carry y offsets, not indexes:
+        ship_0, ship_39, ...); the switch is checked in memory."""
         wanted = self.config.ship.strip()
         self.status = f"Switching to {wanted}"
-        if not self._ui_shows("hangar_tab_active"):
-            if not self._hangar_panel_open():
-                self._key("SPACE")
-                time.sleep(1.5)
-            self._click_tab("hangar", HANGAR_TAB)
-            time.sleep(1.0)
-        self._click(HANGAR_SHIPS)
-        time.sleep(1.0)
-        entries = self._ship_list()
-        if not entries:
-            time.sleep(1.5)
-            entries = self._ship_list()
-        self.ship_list = entries
-        if entries:
-            _save_state({"owned_ships": entries})
-        entry = ships.find(entries, wanted)
-        if entry is None:
-            self.ship_switch_failed = wanted
-            self._log("warning", f"Ship '{wanted}' is not in the hangar's ship list; flying the current one")
-            self._key("SPACE")
-            return
-        if entry["type"] == world.ship_type:
-            self._key("SPACE")
-            return
-        count, index = len(entries), entry["index"]
-        visible = SHIP_ROWS_VISIBLE
-        span = max(1, count - visible)
-        top, bottom = SHIP_TRACK
-        length = bottom - top
-        thumb = max(20.0, length * visible / count) if count > visible else length
-        x = self._point(("right", SHIP_SCROLL_X, "top", 0))[0]
-        aim = min(max(index - 3, 0), span) if count > visible else 0
-        for attempt in range(SHIP_SWITCH_TRIES):
-            if count > visible:
-                # To the top (pages on the track above the thumb), then the thumb down to the wanted offset.
-                for _ in range(count // visible + 2):
-                    self._click(("right", SHIP_SCROLL_X, "top", top + 12))
-                    time.sleep(0.15)
-                start = top + thumb / 2
-                self.input.drag(x, start, x, start + (length - thumb) * aim / span, "left")
-                time.sleep(0.6)
-            row = index - aim
-            if 0 <= row < visible + 1:
-                base = self._point(SHIP_ROW)
-                self.input.hover(base[0], base[1] + row * SHIP_ROW_STEP)
-                time.sleep(UI_HOVER_S)
-                self.input.click(base[0], base[1] + row * SHIP_ROW_STEP, "left", hold_s=UI_HOLD_S)
-            time.sleep(1.5)
-            now_world = self._read()
-            active = now_world.ship_type if now_world else None
-            if active == entry["type"]:
-                self._log("info", f"Switched to {ships.label(entry)}")
-                self._key("SPACE")
+
+        def rows():
+            panel = self.ui.find("ContextPanel")
+            return [w for w in self.ui.rows(panel, "_ItemButtonMain") if w.name.startswith("ship_")] if panel else []
+        try:
+            if not self._panel_tab("HANGAR", rows):
                 return
-            # Which row was hit tells where the list really stands: correct the aim by the difference.
-            hit = [e["index"] for e in entries if e["type"] == active]
-            if hit:
-                clicked = min(hit, key=lambda i: abs(i - index))
-                aim = min(max(aim + (clicked - index), 0), span)
-            self._debug(f"ship switch: wanted row {index}, got {active}; aiming at offset {aim}")
-        self.ship_switch_failed = wanted
-        self._log("warning", f"Could not switch to {ships.label(entry)}; flying the current ship")
-        self._key("SPACE")
+        except StopBot:
+            entry_button = next(iter(self.ui.find_end("HangarPanelColLeftList_0_ItemButton")), None)
+            if entry_button is None:
+                raise
+            self._click_widget(entry_button)  # the ship list is the HANGAR tab's first entry
+            if not self._ui_wait(rows):
+                raise self._ui_fail("the hangar's ship list did not show")
+        try:
+            entries = self._ship_list()
+            if not entries:
+                time.sleep(1.5)  # the list is still being filled
+                entries = self._ship_list()
+            self.ship_list = entries
+            if entries:
+                _save_state({"owned_ships": entries})
+            entry = ships.find(entries, wanted)
+            if entry is None:
+                self.ship_switch_failed = wanted
+                self._log("warning", f"Ship '{wanted}' is not in the hangar's ship list; flying the current one")
+                return
+            if entry["type"] == world.ship_type:
+                return
+            shown = rows()
+            if len(shown) != len(entries):
+                self.ship_switch_failed = wanted
+                self._log("warning", f"The hangar lists {len(shown)} ships, memory {len(entries)}; not switching")
+                return
+            view = next(iter(self.ui.find_end("HangarPanelColRightList")), None)
+            button = self._scroll_into_view(view, lambda: rows()[entry["index"]]) if view else None
+            if button is None:
+                raise self._ui_fail(f"the row of {ships.label(entry)} could not be brought into view")
+            self._click_widget(button)
+            switched = self._wait(lambda w: w.ship_type == entry["type"], 3, "ship switch")
+            if switched is None:
+                self.ship_switch_failed = wanted
+                self._log("warning", f"Could not switch to {ships.label(entry)}; flying the current ship")
+                return
+            self._log("info", f"Switched to {ships.label(entry)}")
+        finally:
+            self._close_context_panel()
+

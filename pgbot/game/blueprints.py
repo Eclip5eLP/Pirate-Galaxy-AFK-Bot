@@ -33,12 +33,39 @@ CONTAINER_CLASS = "com/splitscreen/amj"
 TEMPLATE_BASE = "com/splitscreen/hi"
 CHUNK = 1 << 20
 RESCAN_S = 600  # look for the container again this often (the server may replace it)
+EMPTY_RESCAN_S = 120  # no container found: search again this much later (rescan() searches at once in hangars)
 MAX_PARTS = 1000  # a parts count above this is no parts count
 # The container in memory is a copy the client fetched from the server (getBlueprintMemory, a server call made when
 # some panels are built); pickups never update it. Found 2026-11-17: it still said A110 Speed Drone 3/10 when the
 # game said "collected (6/10)", and three "missing" blueprints were "Converted known blueprint". The game's pickup
 # messages carry the live count, so they are read too and kept here between runs (counts only go up).
 SEEN_FILE = pathlib.Path(os.environ.get("LOCALAPPDATA", ".")) / "pgbot" / "bp_seen.json"
+
+
+# Parts needed per template id (item data, the same for every pilot), saved between runs (2026-11-23).
+NEEDED_FILE = pathlib.Path(os.environ.get("LOCALAPPDATA", ".")) / "pgbot" / "parts_needed.json"
+# Pause after each heap chunk of a scan: the scans are pure Python work in their own thread and kept the bot thread
+# waiting (fight ticks of 1-2 s, profile 2026-11-23 01:31). A 512 MB scan gets ~0.5 s longer.
+SCAN_YIELD_S = 0.001
+
+
+def _load_needed():
+    try:
+        data = json.loads(NEEDED_FILE.read_text(encoding="utf-8"))
+        return {int(k): int(v) for k, v in data.items() if isinstance(v, int) and 0 < v <= MAX_PARTS}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _save_needed(parts_needed):
+    known = {str(k): v for k, v in parts_needed.items() if isinstance(v, int) and 0 < v <= MAX_PARTS}
+    try:
+        NEEDED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp = NEEDED_FILE.with_suffix(".tmp")
+        temp.write_text(json.dumps(known, sort_keys=True), encoding="utf-8")
+        os.replace(temp, NEEDED_FILE)
+    except OSError:
+        pass
 
 
 def seen_file(pilot_row=1):
@@ -62,7 +89,9 @@ class BlueprintBook:
         self.owns_process = owns_process
         self.log = log
         self.container = None  # address of the player's blueprint container
-        self.parts_needed = {}  # template id -> unlockcount (None: no template found)
+        # template id -> unlockcount (None: no template found this run). Known counts are kept between runs
+        # (NEEDED_FILE): each unknown one costs a full heap scan, ~25 of them in the first fights after a restart.
+        self.parts_needed = _load_needed()
         self.found = {}  # template id -> parts found, as last read
         self.installed = []  # template ids of the ship's installed items (to recognise the player's container)
         self._requests = queue.Queue()
@@ -223,7 +252,12 @@ class BlueprintBook:
                 if jvm is None:
                     jvm = JVM(self.process)
                 since = time.monotonic() - self._last_scan
-                if self.container is None or since > RESCAN_S or (time.monotonic() < self._scan_until and since > 2.0):
+                # No container in memory (outside a hangar it never is): search again only every EMPTY_RESCAN_S. It
+                # searched on every pass (2 s), a full heap scan, and took ~60% of the bot's time in fights: ticks of
+                # 1.1-1.5 s instead of 0.2 s, 1-3 blaster shots of ~10 possible per 15 s (profile 2026-11-23 01:17).
+                # Hangars call rescan() / keep_scanning(), which search every 2 s as before.
+                if (self.container is None and since > EMPTY_RESCAN_S) or since > RESCAN_S \
+                        or (time.monotonic() < self._scan_until and since > 2.0):
                     self._find_container(jvm)
             except Exception as error:
                 self.log(f"blueprint book: search failed, retrying ({error})")
@@ -258,6 +292,8 @@ class BlueprintBook:
                 continue
             try:
                 self.parts_needed[template_id] = self._parts_needed(jvm, template_id)
+                if self.parts_needed[template_id]:
+                    _save_needed(self.parts_needed)
                 self._refresh_found(jvm, [template_id])
                 self._pending.discard(template_id)
             except Exception as error:
@@ -276,6 +312,7 @@ class BlueprintBook:
             size -= size % 8
             yield from self._read_pieces(address, size, (CHUNK, 1 << 16, 1 << 12))
             address += size
+            time.sleep(SCAN_YIELD_S)  # let the bot thread run (see SCAN_YIELD_S)
 
     def _read_pieces(self, address, size, sizes):
         try:
@@ -403,6 +440,7 @@ class BlueprintBook:
         for template_id, entry in templates.items():
             if entry["needed"]:
                 self.parts_needed[template_id] = entry["needed"]
+        _save_needed(self.parts_needed)
         self._refresh_found(jvm, list(templates))
         self.log(f"blueprint book: {len(templates)} item templates read "
                  f"({sum(1 for e in templates.values() if e['needed'])} with a parts count)")

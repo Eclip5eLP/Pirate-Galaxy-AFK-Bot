@@ -73,7 +73,7 @@ def system_blueprints(system, skipped=None):
     want = myzen.normalize(system)
     out = {}
     note = skipped.append if skipped is not None else (lambda item: None)
-    system_words = {want} | {myzen.normalize(p) for p in _system_planets(system)}
+    system_words = {want} | {myzen.place_key(p) for p in _system_planets(system)}
     for bp in (myzen.load() or {}).get("blueprints", []):
         places = bp.get("planets", [])
         known = [p for p in places if myzen.farmable(p)]  # not Colossus, Dante (conquest only)
@@ -232,10 +232,10 @@ def by_planet(missing):
 def seek_targets(entries, planet):
     """(enemy names, (min level, max level)) to hunt on a planet for these blueprints."""
     names, lows, highs = set(), [], []
-    want = myzen.normalize(planet)
+    want = myzen.place_key(planet)
     for entry in entries:
         for drop in entry["drops"]:
-            if not any(myzen.normalize(p) == want for p in drop["planets"]):
+            if not any(myzen.place_key(p) == want for p in drop["planets"]):
                 continue
             names.update(myzen.full_enemy_names(drop))
             if drop.get("enemy_levels"):
@@ -250,13 +250,27 @@ def seek_wants(entries, planet):
     keep each blueprint's own (Mars, 2026-11-21: the AM Power Repair Target needs R50 Menders, the R45 ones cannot
     drop it)."""
     wants = []
-    want = myzen.normalize(planet)
+    want = myzen.place_key(planet)
     for entry in entries:
         for drop in entry["drops"]:
-            if any(myzen.normalize(p) == want for p in drop["planets"]):
-                wants.append({"label": entry["label"], "names": myzen.full_enemy_names(drop),
-                              "levels": tuple(drop["enemy_levels"]) if drop.get("enemy_levels") else None})
+            if any(myzen.place_key(p) == want for p in drop["planets"]):
+                names = myzen.full_enemy_names(drop)
+                wants.append({"label": entry["label"], "names": names,
+                              "levels": tuple(drop["enemy_levels"]) if drop.get("enemy_levels") else None,
+                              # Site tags per enemy ("Signor [Comm.]": squad leaders only; user, 2026-11-22).
+                              "conditions": dict(zip(names, myzen.drop_conditions(drop)))})
     return wants
+
+
+def name_conditions(wants):
+    """Enemy name -> the conditions every one of its drops here sets (an enemy that drops one sought blueprint
+    without a condition is fought without it). Only names with conditions are listed."""
+    out = {}
+    for item in wants:
+        for name in item["names"]:
+            conditions = frozenset(c for c in (item.get("conditions") or {}).get(name, ()) if not c.startswith("?"))
+            out[name] = conditions if name not in out else out[name] & conditions
+    return {name: conditions for name, conditions in out.items() if conditions}
 
 
 def name_levels(wants):

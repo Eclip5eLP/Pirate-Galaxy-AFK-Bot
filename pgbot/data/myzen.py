@@ -10,6 +10,9 @@ Researched 2026-11-11 (docs/NOTES.md):
   whole map), so marker blob centres convert to world units like minimap pixels.
 
 Everything is downloaded once (Update in the settings tab) and cached in %LOCALAPPDATA%\\pgbot\\myzen.json.
+
+Since 2026-11-22 the data comes from the user's wiki API (pg.eclip5e.com/wiki/api, see "Wiki API" below) in the same
+cache format; the old site is the fallback, and its entries stay for blueprints the API has no enemy drop for.
 """
 import json
 import math
@@ -38,6 +41,14 @@ def normalize(name):
     """Lower case, no accents, letters and digits only: 'Vénar' -> 'venar'."""
     text = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def place_key(name):
+    """normalize() for place names, without a leading "The": the game calls Sol3Moon1 "The Moon", the site "Moon"
+    (server 2026-11-25: "Moon not found in the destination list", then "Not landing on The Moon: the plan is Moon").
+    Every comparison of planet names goes through this."""
+    key = normalize(name)
+    return key[3:] if key.startswith("the") and (name or "").strip().lower().startswith("the ") else key
 
 
 def _get(path, attempts=4, timeout=60):
@@ -397,9 +408,13 @@ SYSTEM_LEVELS = [("Vega", 0, 14), ("Antares", 15, 24), ("Gemini", 25, 32), ("Miz
 
 
 def update(progress=lambda text: None, fallback=None):
-    """Download everything, save the cache and return it. If the site cannot be reached (or fails partway) and
-    fallback is given, the backup it returns (bytes of a saved myzen.json) is used instead (user, 2026-11-21: the
-    site was down). Raises OSError if neither works."""
+    """Download everything, save the cache and return it. Source order: the wiki API (user's guide, 2026-11-22: exact
+    map points, spawn levels and drop conditions), the old site, then the backup fallback returns (bytes of a saved
+    myzen.json; user, 2026-11-21: the site was down). Raises OSError if none works."""
+    try:
+        return _download_api(progress)
+    except (OSError, ValueError, KeyError, TypeError) as api_error:
+        progress(f"Wiki API not usable ({type(api_error).__name__}: {api_error}); using the old site")
     try:
         return _download(progress)
     except (OSError, ValueError) as error:  # URLError and timeouts are OSErrors
@@ -427,6 +442,175 @@ def fetch_backup(url=BACKUP_URL, timeout=60):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read()
+
+
+# Wiki API ------------------------------------------------------------------------------------------------------
+# The user's guide (pg.eclip5e.com/wiki, 2026-11-22): the same data as the old site, as JSON. Map points come in world
+# units (no overlay image reading), every spawn has its level, every drop its conditions as codes, Death Squad routes
+# are paths. Converted to the cache format below, so the rest of the bot reads it as before.
+
+API_BASE = "https://pg.eclip5e.com/wiki/api/v1/"
+API_PAGE = 1000
+API_KINDS = {"bp": "BP", "rare": "Rare BP", "ancient": "Ancient BP", "skull": "skull BP", "conquest": "Conquest BP"}
+# Drop condition codes -> the conditions fight.py checks (see DROP_TAGS). Codes that set nothing: the name already
+# says it ("Rare Scout") or they are no enemy condition (another source, a gold price).
+API_CONDITIONS = {"commander_only": {"commander"}, "deathsquad_commander_only": {"commander"},
+                  "deathsquad_only": {"ds"}, "not_deathsquad": {"non_ds"}, "at_lz_only": {"lz"},
+                  "not_at_lz": {"not_lz"}, "includes_deathsquad": set(), "rare_variant": set(), "also_from": set(),
+                  "alt_purchase": set()}
+DS_CELL = MAP_SPAN / 367 * 4  # the old overlay cell size (4 pixels of a 367 px overlay, ~1,674 units)
+
+
+def _api(path, attempts=4, timeout=60):
+    """GET one API path, the "data" part of the answer."""
+    request = urllib.request.Request(API_BASE + path, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                answer = json.loads(response.read().decode("utf-8"))
+            return answer["data"], answer.get("meta") or {}
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError):
+            if attempt == attempts - 1:
+                raise
+            time.sleep(3 * (attempt + 1))
+
+
+def _api_drops(progress):
+    rows, offset = [], 0
+    while True:
+        page, meta = _api(f"drops?limit={API_PAGE}&offset={offset}")
+        rows += page
+        total = meta.get("total") or 0
+        progress(f"Drops {len(rows):,}/{total:,}")
+        offset += API_PAGE
+        if not page or offset >= total:
+            return rows
+
+
+def _route_cells(paths):
+    """Grid cells (old overlay cell size) along Death Squad route paths [[[x, y], ...], ...]."""
+    cells = set()
+    for path in paths or []:
+        for (x0, y0), (x1, y1) in zip(path, path[1:]):
+            steps = max(1, int(math.hypot(x1 - x0, y1 - y0) // (DS_CELL / 3)))
+            for i in range(steps + 1):
+                x, y = x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps
+                cx = (math.floor((x + MAP_OFFSET) / DS_CELL) + 0.5) * DS_CELL - MAP_OFFSET
+                cy = (math.floor((y + MAP_OFFSET) / DS_CELL) + 0.5) * DS_CELL - MAP_OFFSET
+                cells.add((round(cx), round(cy)))
+    return sorted(cells)
+
+
+def api_planet_entry(planet, points):
+    """Cache entry of a planet from /planets and /planets/{id}/map."""
+    entry = {"id": planet["siteId"], "label": planet["name"], "system": planet["system"], "wiki_id": planet["id"],
+             "internal": planet.get("internal"), "energy": [], "landing": [], "spots": {}}
+    for p in points:
+        layer = p.get("layer")
+        if layer in ("energy", "landing"):
+            entry[layer].append((p["x"], p["y"]))
+        elif layer == "enemy" and p.get("spot"):
+            spot = entry["spots"].setdefault(p["spot"], {"centres": [], "cells": [], "labels": []})
+            spot["centres"].append((p["x"], p["y"]))
+            spot["labels"].append([p["x"], p["y"], p.get("level")])
+            route = (p.get("route") or {}).get("path")
+            if route:
+                spot.setdefault("routes", []).extend(route)
+                spot["cells"] = sorted(set(map(tuple, spot["cells"])) | set(_route_cells(route)))
+    return entry
+
+
+def api_blueprints(rows):
+    """Cache blueprint entries from API drop rows: one per blueprint, place and level range (enemies of a row share
+    their levels, as a site row did), each enemy with its faction and conditions. A row with an event note (Breeder
+    drops "Vega Ancient" in a Valentine's mission only) counts as an event source, as do rows without an enemy."""
+    out = {}
+    for r in rows:
+        notes = r.get("notes") or []
+        # Event missions and Santa's stash (A036 Locator Drone: a Scientist at Xmas only).
+        event = any(n.get("code") in ("event", "locator_stash") for n in notes)
+        levels = tuple(r["levels"]) if r.get("levels") else None
+        place = r.get("planetName")
+        if r.get("kind") == "skull" and place and place.endswith(" System"):
+            place = place[:-len(" System")]  # XC Remnants' skull blueprints: "Vega", not farmed (bpplan)
+        key = (r["blueprint"], place, levels if r.get("enemy") and not event else None)
+        entry = out.get(key)
+        if entry is None:
+            entry = out[key] = {
+                "name": r["name"], "category": r["item"], "type": r["item"], "kind": API_KINDS.get(r["kind"], "BP"),
+                "item_level": r.get("itemLevel"), "planets": [place] if place and place != "None" else [],
+                "enemies": [], "factions": [], "conditions": [], "enemy_levels": list(levels) if levels else None,
+                "drop_text": "", "notes": [], "event_sources": [], "wiki_id": r["blueprint"]}
+        for note in notes:
+            if note.get("text") and note["text"] not in entry["notes"]:
+                entry["notes"].append(note["text"])
+        if not r.get("enemy") or event:
+            source = r.get("enemyName") or r.get("source")
+            if source and source not in entry["event_sources"]:
+                entry["event_sources"].append(source)
+            continue
+        codes = set()
+        for c in r.get("conditions") or []:
+            codes |= API_CONDITIONS.get(c.get("code"), {"?" + str(c.get("code"))})
+        for faction in r.get("factions") or [None]:
+            if (r["enemyName"], faction) in zip(entry["enemies"], entry["factions"]):
+                continue
+            entry["enemies"].append(r["enemyName"])
+            entry["factions"].append(faction)
+            entry["conditions"].append(sorted(codes))
+        raws = " ".join(c.get("raw") or "" for c in r.get("conditions") or [] if c.get("code") in API_CONDITIONS
+                        and API_CONDITIONS[c.get("code")])
+        lv = f"R{levels[0]}" + (f"-{levels[1]}" if levels[1] != levels[0] else "") + " " if levels else ""
+        entry["drop_text"] = " ".join(f"{entry['drop_text']} {lv}{r['enemyName']} {raws}".split())
+    blueprints = list(out.values())
+    for bp in blueprints:
+        if not bp["enemies"] and not bp["event_sources"]:
+            bp["drop_text"] = "; ".join(bp["notes"])
+    return blueprints
+
+
+def legacy_drops(api_entries, old_entries):
+    """Old-site entries of blueprints the API has no enemy drop for, while the old site had one, marked "legacy" so
+    they stay through later API updates. 2026-11-22: ~80 API rows hold "Energy Consumption" instead of their place
+    and enemy (old site: "Prosperous and Commerce Central", Custodian Comm., e.g. Enhanced Fusion Protector)."""
+    with_enemy = {normalize(label(bp)) for bp in api_entries if bp.get("enemies")}
+    return [dict(bp, legacy=True) for bp in old_entries
+            if (bp.get("legacy") or not bp.get("wiki_id")) and any(e.strip("? ") for e in bp.get("enemies") or [])
+            and normalize(label(bp)) not in with_enemy]  # "?": the site does not know the enemy either
+
+
+def _download_api(progress):
+    progress("Wiki API: planets")
+    planets, _ = _api("planets", attempts=2, timeout=20)  # a site that is down fails fast (next source)
+    data = {"fetched": time.strftime("%Y-%m-%d %H:%M"), "source": "wiki-api", "blueprints": [], "planets": {}}
+    for number, planet in enumerate(planets, 1):
+        progress(f"Planets {number}/{len(planets)}: {planet['name']}")
+        points, _ = _api(f"planets/{planet['id']}/map")
+        entry = api_planet_entry(planet, points)
+        names = {entry["label"], entry["id"]} | set(entry["label"].split("/"))
+        if "/" in entry["label"]:
+            names |= {"Planetary Body " + part for part in entry["label"].split("/")}  # API drop places
+        for name in names:
+            data["planets"][place_key(name)] = entry
+        time.sleep(0.05)
+    data["blueprints"] = api_blueprints(_api_drops(progress))
+    if not data["blueprints"] or not data["planets"]:
+        raise ValueError("wiki API returned no blueprints or planets")
+    old = load() or {}
+    data["blueprints"] += legacy_drops(data["blueprints"], old.get("blueprints") or [])
+    # Hangars are not in the API: kept from the last cache, else read from the old site's start page.
+    data["hangars"] = old.get("hangars") or {}
+    if not data["hangars"]:
+        try:
+            data["hangars"] = parse_hangars(_text(_get("")))
+        except OSError:
+            pass
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    CACHE.write_text(json.dumps(data), encoding="utf-8")
+    _loaded.clear()
+    return data
 
 
 def _download(progress):
@@ -468,7 +652,7 @@ def _download(progress):
             time.sleep(0.3)
         # "AX-03/BX-12/..." is one map shared by several planets.
         for part in name.split("/"):
-            data["planets"][normalize(part)] = entry
+            data["planets"][place_key(part)] = entry
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(data), encoding="utf-8")
     _loaded.clear()
@@ -572,11 +756,11 @@ def _expand_areas(data):
     if not data:
         return data
     planets = data.get("planets", {})
-    by_key = {normalize(v["id"]): v for v in planets.values()}
+    by_key = {place_key(v["id"]): v for v in planets.values()}
     names = {}  # display name used in drops -> planet entry
     for bp in data.get("blueprints", []):
         for place in bp.get("planets", []):
-            info = planets.get(normalize(place)) or by_key.get(normalize(place))
+            info = planets.get(place_key(place)) or by_key.get(place_key(place))
             if info and normalize(info["id"]) not in CONQUEST_ONLY:
                 names.setdefault(place, info)
     # Enemy names the site ran together: "Marauder, Resurrector" (comma) is split at the comma; "Rocketeer Rocket
@@ -588,6 +772,8 @@ def _expand_areas(data):
         if len(enemies) == len(factions):
             vocabulary.update(e for e in enemies if "," not in e)
     for bp in data.get("blueprints", []):
+        if bp.get("wiki_id"):
+            continue  # wiki API: one clean name per enemy, aligned with its faction and conditions
         enemies = [part.strip() for e in bp.get("enemies") or [] for part in e.split(",") if part.strip()]
         factions = bp.get("factions") or []
         if len(enemies) < len(factions):
@@ -673,16 +859,59 @@ def full_enemy_names(drop):
     return names
 
 
+# Tags the site puts after an enemy in a drop cell (user, 2026-11-22: "[Comm.]" means only the squad leaders drop
+# it; "(at LZ only)": only those at the landing zone). Each tag -> the condition it sets on that enemy.
+DROP_TAGS = (
+    (re.compile(r"\[\s*(?:DS\s+)?Comm(?:\.|ander)\s*\]", re.I), "commander"),  # [Comm.], [DS Comm.], [DS Commander]
+    (re.compile(r"\(\s*at\s+LZ\s+only\s*\)", re.I), "lz"),
+    (re.compile(r"\(\s*not\s+at\s+LZ\s*\)", re.I), "not_lz"),
+    (re.compile(r"\(\s*non-?\s*DS\s+only\s*\)", re.I), "non_ds"),
+    (re.compile(r"\(\s*DS\s+only\s*\)", re.I), "ds"),
+)
+_TAG_TEXT = re.compile(r"\[[^\]]*\]|\([^)]*\)")
+
+
+def drop_conditions(drop):
+    """Per enemy of a drop (same order as drop["enemies"]): the set of conditions its site tags set ("commander",
+    "lz", "not_lz", "ds", "non_ds"), and "?<tag>" for a tag not known here. The tags stand after the enemy's name in
+    the drop text ("R96 Abasis [DS Commander] R94 Ignomes [DS Commander]"; "Signor [Comm.]")."""
+    enemies = drop.get("enemies") or []
+    if "conditions" in drop:  # wiki API data: conditions per enemy, already mapped (API_CONDITIONS)
+        return [set(c) for c in drop["conditions"]] + [set()] * (len(enemies) - len(drop["conditions"]))
+    text = drop.get("drop_text") or ""
+    starts, cursor = [], 0
+    for name in enemies:
+        at = text.lower().find(name.lower(), cursor) if name else -1
+        starts.append(at)
+        if at >= 0:
+            cursor = at + len(name)
+    out = []
+    for i, name in enumerate(enemies):
+        if starts[i] < 0:
+            out.append(set())
+            continue
+        end = next((s for s in starts[i + 1:] if s >= 0), len(text))
+        tail = text[starts[i] + len(name):end]
+        conditions = set()
+        for tag in _TAG_TEXT.findall(tail):
+            if tag.lower().startswith("[or"):
+                continue  # a gold price
+            found = [cond for pattern, cond in DROP_TAGS if pattern.fullmatch(tag.strip())]
+            conditions |= set(found) if found else {"?" + tag}
+        out.append(conditions)
+    return out
+
+
 def planet_info(display_name):
     """Site data for a planet by its in-game display name, or None."""
     data = load()
     if not data or not display_name:
         return None
-    key = normalize(display_name)
+    key = place_key(display_name)
     if key in data["planets"]:
         return data["planets"][key]
     for entry in data["planets"].values():
-        if normalize(entry["id"]) == key:
+        if place_key(entry["id"]) == key:
             return entry
     return None
 
@@ -804,6 +1033,19 @@ def enemy_spawns(display_name, full_name):
                 level = max(dict.fromkeys(near), key=near.count)
         out.append((round(x), round(y), level))
     return out
+
+
+def at_landing_zone(display_name, full_name, x, y):
+    """True if (x, y) is in the enemy's site area nearest the planet's landing point ("R9 Sentinel (at LZ only)" on
+    Lyris; user, 2026-11-22), False if in another of its areas, None if the site data does not tell."""
+    info = planet_info(display_name)
+    spot = _overlay(info.get("spots", {}), full_name) if info else None
+    centres = [tuple(c) for c in (spot or {}).get("centres") or []]
+    landing = [tuple(p) for p in (info or {}).get("landing") or []]
+    if not centres or not landing:
+        return None
+    lz = min(centres, key=lambda c: min(math.hypot(c[0] - lx, c[1] - ly) for lx, ly in landing))
+    return min(centres, key=lambda c: math.hypot(c[0] - x, c[1] - y)) == lz
 
 
 def spawn_values(display_name, wants):

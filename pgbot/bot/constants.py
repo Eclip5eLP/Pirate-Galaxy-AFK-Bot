@@ -1,45 +1,15 @@
-"""Tuning constants and UI positions of the bot (moved from core.py; each keeps its reasoning)."""
+"""Tuning constants of the bot (moved from core.py; each keeps its reasoning). UI places are read from memory
+(game/ui.py), never fixed here."""
 import os
 import pathlib
 
 from .config import SETTINGS_FILE
 
 
-# UI positions measured on a 3440x1440 borderless window (docs/phase1-findings.md), as offsets from edges.
-RESCUE_TOAST = ("centre", -85, "bottom", -133)
-RESCUE_STARBASE_ROW = ("centre", 0, "bottom", -286)
-HANGAR_MAINTENANCE_TAB = ("right", -364, "top", 46)
-HANGAR_REPAIR_BUTTON = ("right", -77, "top", 133)
-# Reference images (from the working repair of 2026-11-12 11:18) and the window area to find them in, by window
-# width and height: the hangar tab bar with Maintenance active, and the repair dialog's OK / Cancel row.
-UI_DIR = pathlib.Path(__file__).resolve().parent.parent / "input" / "ui"
-UI_CHECKS = {
-    "maintenance_tabs": lambda w, h: (w - 700, 20, w - 150, 75),  # wide: some hangars have a CONQUEST tab in front
-    "repair_buttons": lambda w, h: (w // 2 - 170, h // 2 + 15, w // 2 + 170, h // 2 + 80),
-    "gate_tab": lambda w, h: (w - 560, 25, w - 400, 75),
-    "travel_hyperjump": lambda w, h: (w - 160, 380, w, 425),  # the travel panel's Hyperjump button
-    "gate_jump": lambda w, h: (w - 140, 385, w - 20, 435),
-    "drone_setup_title": lambda w, h: (w // 2 - 170, h // 2 - 215, w // 2 + 170, h // 2 - 160),
-    "drone_charge_button": lambda w, h: (w // 2 + 170, h // 2 + 110, w // 2 + 300, h // 2 + 165),
-    "landing_choose_zone": lambda w, h: (w // 2 - 200, h // 2 - 240, w // 2 + 200, h // 2 - 140),
-    "hangar_tab_active": lambda w, h: (w - 700, 20, w - 150, 75),
-}
 # BP Completion (user, 2026-11-16): the player's blueprint progress is only in memory in a hangar. Orbits with a
 # hangar have it in the location menu under the minimap: the menu button, then the "Hangar" row (Vénar orbit).
 HANGAR_KEY = "F7"  # in an orbit with a hangar: into the hangar (user, 2026-11-17)
 HANGAR_KEY_WAIT_S = 10
-# Ship switching in a hangar (2026-11-17, game input tested with the user): Space opens the panel, the HANGAR tab, then
-# "Ships"; one click on a row switches the active ship at once. Rows 39 px apart, 8 visible; the list scrolls only with
-# its scrollbar (a click on the track pages, a drag moves the thumb). Row order and names come from memory
-# (pgbot/game/ships.py), the result is checked in memory (the active ship's type).
-HANGAR_TAB = ("right", -284, "top", 46)
-HANGAR_SHIPS = ("right", -500, "top", 72)
-SHIP_ROW = ("right", -240, "top", 77)
-SHIP_ROW_STEP = 39
-SHIP_ROWS_VISIBLE = 8
-SHIP_SCROLL_X = -15  # from the right edge
-SHIP_TRACK = (80, 378)  # scrollbar track, top to bottom
-SHIP_SWITCH_TRIES = 4
 HANGAR_FALLBACKS = ("Gemini Starbase", "Kalabesh")  # hangars every player can reach, in this order (user)
 BP_REPLAN_S = 900  # re-plan the missing blueprints this often (and whenever new hangar data was read)
 BP_LEVEL_MARGIN = 2  # planets whose enemies are at most this many levels above the ship come first
@@ -50,50 +20,42 @@ BP_LEVEL_MARGIN = 2  # planets whose enemies are at most this many levels above 
 # started over (catalogue requested again), and planned on old counts (2026-11-18 00:06:04, 00:06:24).
 BP_CATALOG_WAIT_S = 90  # wait this long in a hangar for the item catalogue
 BP_FRESH_WAIT_S = 60  # wait this long in orbit for the server's copy of the blueprint container
-# "Landing - Choose a zone" window in an orbit shared by two zones (Earth / Earth in Unrest, user 2026-11-16): two
-# cards side by side, centred on screen; a click on a card's picture lands there.
-LANDING_CARD = {"left": ("centre", -142, "middle", -60), "right": ("centre", 142, "middle", -60)}
 LANDING_WAIT_S = 12
-UI_MATCH_MIN = 0.8
 UI_HOVER_S = 0.3  # cursor rests on a UI element this long before the press
 UI_HOLD_S = 0.12  # UI button press length
-REPAIR_CONFIRM_OK = ("centre", -62, "middle", 48)
-STARMAP_ROW = ("right", -424, "top", 82)
-STARMAP_ROW_STEP = 49
+UI_WAIT_S = 3.0  # how long a UI step waits for its widget to show (memory, game/ui.py)
+UI_SETTLE_S = 2.0  # a widget is clicked once its place stops changing (panels slide in), waiting at most this long
+UI_SETTLE_STEP_S = 0.15
+UI_DUMP_MAX = 400  # shown widgets written to the debug log when a UI step finds nothing
+SCROLL_CLICKS_MAX = 80  # scrollbar arrow clicks at most to bring a list row into view
+SCROLL_MARGIN = 10  # a row is clicked with its middle at least this many pixels inside the list
+SCROLL_STEP_S = 0.15  # after each scrollbar arrow click
+RESCUE_OPTIONS = 4  # Ship Rescue window options RescueWindowText_0..3 (rescue.layout, rescue_conquest.layout)
 SELECT_MIN_DIST = 350  # an enemy closer than this is under the ship: a click there selects nothing
 SELECT_BACK_OFF = 900  # all attackers that close: back off this far to aim
 SELECT_GIVE_UP_S = 6  # a pickup that stays unselectable this long is set aside for 2 min
-STARMAP_SCROLLBAR = ("right", -262, "top", 120)  # top of the destination list's scrollbar thumb
-STARMAP_SCROLL_STEP = 150  # pixels the thumb is dragged per page
-STARMAP_MAX_PAGES = 6
-STARMAP_FIRST_TRIES = 4  # the first destination row is clicked this often before the list counts as not open
-STARMAP_TRAVEL = ("right", -60, "top", 406)
 # Star gates (user demo 2026-11-12): each system has one gate orbit in its starmap ("DraconisGate"; in Gemini the
 # starbase is the gate). There Space opens the STARGATE tab: a list of the unlocked systems in progression order and
-# a Jump button; a jump loads and puts the ship at the target system's gate orbit. Rows are found by their name
-# image (pgbot/input/ui/gate_row_<system>.png, from the demo; 1.00 own row vs <= 0.57 others).
-GATE_JUMP = ("right", -73, "top", 410)
-GATE_LIST_AREA = lambda w, h: (w - 540, 55, w - 330, 560)  # noqa: E731
+# a Jump button; a jump loads and puts the ship at the target system's gate orbit (all found in memory, travel.py).
 GATE_JUMP_TIMEOUT_S = 60
 NO_GATE_SYSTEMS = {"Sirius"}  # no gate travel (user: reached through a Draconis wormhole, changes weekly, for clans)
 GATE_AT_STARBASE = {"Gemini"}  # systems whose starbase is the gate (user demo); others are learned from the starmap
-MINIMAP = ("centre", 239, "bottom", -122)
-MINIMAP_SIZE = 113
-
-# Screen areas never clicked when aiming at the 3D world, measured on the bot's 1280x720 screenshots (2026-11-21):
-# bottom bar from about y 590, top bar to y 35, chat log in the bottom left (x < 310, y 420-590). The old margins
-# (bottom 270, a 520x460 "map panel" top right that the bot never opens) left only x 40-760, y 70-450 at 720p:
-# every click 1,100-2,200 ahead to the right or below counted as off screen, the ship got 550-unit clicks and crawled
-# through the Mars spiral.
-SAFE_MARGIN_BOTTOM = 140
-SAFE_MARGIN_TOP = 70
-CHAT_AREA = (330, 320)  # width, height of the chat log above the bottom-left corner
+MINIMAP_RANGE = 10000  # world units across the HUD minimap (Minimap widget)
+# World clicks avoid every shown UI panel, read from memory (camera._ui_cover); the old fixed margins (bottom 270, a
+# 520x460 "map panel" top right that the bot never opens) left only x 40-760, y 70-450 at 720p and the ship crawled
+# through the Mars spiral with 550-unit clicks (2026-11-21).
+UI_COVER_S = 2.0  # the shown panels are read again after this long
+UI_PANEL_MARGIN = 6  # world clicks stay this many pixels away from shown panels
+UI_EDGE = 20  # world clicks stay this far from the window's edges
 
 
 STATE_FILE = SETTINGS_FILE.parent / "state.json"  # what the bot remembers between runs (last planet farmed)
 
 
 RESCUE_UNLOCK_S = 11  # the rescue toast unlocks about 10 s after being shot down
+RESCUE_QUEUE_WAIT_S = 60  # longest wait for a rescue toast still in the game's toast queue (one shown per 2 s)
+RESCUE_GIVE_UP_S = 300  # a ship still down after this many seconds of rescue attempts pauses the bot (no restart)
+REPAIR_SETTLE_S = 10  # after a refused hangar repair the hull is read again this long before repairing once more
 DANGER_MEMORY_S = 90  # a dangerous squad member out of sight is still avoided this long
 DANGER_TARGET_MARGIN = 1000  # targets, loot and patrol points must be this much beyond the keep-away distance
 DANGER_POSITION_S = 30  # a member's last known position counts this long after it was last seen
@@ -124,6 +86,9 @@ FIRE_SPOT_KEEP = 800  # a firing spot is kept until its target has moved this fa
 STRIKE_RADIUS = 3000  # enemy Orbital Strike blast: the "range" 3000 every Orbital Strike has in the game's item data;
 # the user's recording agrees (all hits within 3,000 of the marker, e.g. -28% at 2,448; none from 3,034-3,444), and a
 # dodge to ~2,980 still died on Earth in Unrest (2026-11-16 18:53, level 89 enemies, one hit from 100%)
+HIGH_TOP_UP_BELOW = 0.60  # High level farming: repair out of combat below this hull (user, 2026-11-22)
+OWN_STRIKE_MIN_ENEMIES = 3  # High level farming: own Orbital Strike only on this many enemies around the target
+OWN_STRIKE_AREA = 1500  # ... within this distance of the target (2026-11-22)
 STRIKE_MARGIN = 800  # dodge this much further out: the player gets 3,150-4,400 away (2026-11-16 recordings)
 SIGNOR_FINISH_SHARE = 0.25  # a Signor below this hp share is not finished while a live strike marker is near
 ORBITAL_SPLASH = 1800  # an area attack skill (Orbital Strike) hits others within about this of its target
@@ -170,6 +135,10 @@ BP_HUNT_FIELD_REACH = 15000  # nor with an energy field this close (collect ther
 GHOST_IGNORE_S = 120  # an attacker that cannot be selected and does no damage is ignored this long
 SELECT_STEP = 900  # sideways step when an attacker cannot be selected (a new view of it)
 WEAPON_GAP_S = 0.2  # extra wait between the blaster's cycle and an attack skill (and back)
+FIRE_SUMMARY_S = 15.0  # fight fire accounting: one summary line per this much fighting (farm._fire_tick_start)
+PROFILE_TICKS = 60  # fight ticks per profile file (core._profiled_step)
+PROFILE_DUMPS = 0  # profile files per run (0: off; it slows every thread, so tick times are not real with it on)
+SEEK_AREAS_CACHE_S = 30.0  # patrol: the sought spawn areas are worked out again at most this often (farm._seek_areas)
 # Client skill rules (2026-11-12, ako.do / akn): every item use starts a global cooldown of 1,500 ms / cooldown
 # factor (the Speed Actuator raises the factor) during which no other item can be used, and an item in its warm-up
 # blocks all others. The blaster is exempt from the check but its shots start the global cooldown too.
@@ -185,17 +154,11 @@ DEFENSIVE_WORDS = ("protect", "shield", "barrier", "absorb", "heal")  # defensiv
 FIELD_HEAL_HULL = 0.9
 # Drones (user, 2026-11-12): not all on at once, each only when its effect is needed, since active drones drain
 # (3 h from full while on a planet) and recharging costs max(1000, 250 x rank) x 0.55 x factor x missing charge.
-# HUD drone icons: 2 columns right of the skill bar (game 3440 x 1440: slot 0 at (1900, 1368), 26 px apart); a
-# right-click toggles a drone, a left-click opens the Drone Setup window (rows, Charge button, close X).
-DRONE_HUD_STEP = 26
-DRONE_ARROW_CLOSED_DX = 163  # arrow picture's left edge right of the window centre when the panel is closed
+# HUD drone slots (found in memory, drones.py): a right-click toggles a drone, a left-click opens the Drone Setup
+# window.
 DRONE_BACKOFF_S = 120.0  # something looked wrong: leave drones alone this long, doubling up to DRONE_BACKOFF_MAX_S
 DRONE_BACKOFF_MAX_S = 900.0
 DRONE_RECHARGE_CLEAR = 4000  # recharge only with no enemy this close (or within its aggro range + 1,500)
-DRONE_WINDOW_ROW = ("centre", -152, "middle", -156)
-DRONE_WINDOW_ROW_STEP = 39
-DRONE_CHARGE_BUTTON = ("centre", 234, "middle", 135)
-DRONE_WINDOW_CLOSE = ("centre", 278, "middle", -187)
 DRONE_MIN_TOGGLE_S = 3.0  # a drone is not switched again within this time (no flicker); the user toggles 2-5 s
 DRONE_HOLD_S = 2.0  # a drone stays on this long after its reason ended (user: off right after the pickup)
 DRONE_PICKUP_NEAR = 1500  # a pickup drone goes on once the drop is this close
@@ -314,6 +277,7 @@ MAX_RESTARTS_PER_HOUR = 3  # game restarts after crashes
 GAME_RESTART_AFTER_H = 4.0
 GAME_RESTART_LATEST_H = 4.5
 CRASH_CHECK_S = 5.0  # how often the bot looks for the game's crash message box (window.crash_dialog)
+LOGOUT_CHECK_S = 20.0  # how often the bot checks the screen for a login screen (logged out: core._check_logged_out)
 CRASH_EXIT_WAIT_S = 15.0  # after ending the crashed game, how long its process may take to go
 # Taking off to another planet (_leave_planet): the game allows it only a few seconds after the last fight (user).
 LEAVE_CALM_S = 6.0          # nothing fought the ship for this long before F5
@@ -328,6 +292,9 @@ PATROL_SEARCH_BUDGET_S = 0.4  # at most this long per tick trying other patrol p
 PATROL_BLOCKED_KEEP_S = 5.0  # patrol points found blocked by a squad are skipped this long (searched over ticks)
 SQUAD_WAIT_S = 30  # hold position this long for a squad blocking the way before choosing another target
 ESCAPE_SAFE_SHARE = 1.4  # an escape spot is good enough when it ends this share of the keep-away distance away
+POINTER_STEP_S = 0.07    # about a frame of the game (15 fps on the server): what is under the pointer is read again
+POINTER_HIT_S = 0.25     # a select click waits this long for the game to have a unit under the pointer
+SIDESTEP_DEG = 25        # move clicks this far to either side when a ship is in the way
 STUCK_MEMORY_S = 45  # stuck marks (assumed walls) are forgotten after this long
 SHIP_SPEED = 850  # flight speed in units/s (trace 2026-11-11: about 880; squads move 600-1,000)
 EVADE_MIN_CLOSING = 300  # u/s: slower drift toward the ship does not trigger the early warning
@@ -362,12 +329,40 @@ READ_ERRORS_MAX = 30  # failed memory reads within a minute before the game coun
 LOG_DIR = pathlib.Path(os.environ.get("PGBOT_LOG_DIR") or pathlib.Path(__file__).resolve().parent.parent.parent / "logs")
 
 CHAT_WAIT_S = 300  # a chat message from the remote page waits this long for a calm moment (no fight) to be typed
-HYPERJUMP_BUTTON = ("right", -75, "top", 401)  # travel panel (Space), 1280 x 720 on the server 2026-11-19
 HYPERJUMP_MIN_LEFT_S = 25  # not worth the energy for the last seconds of a trip
 HYPERJUMP_SETTLE_S = 4  # the travel panel fades in after the trip starts
 WATCHDOG_S = 30  # bot loop without a finished tick this long: thread stacks to the log
 STUCK_ACTIVE_S = 20  # a skill flagged active this long (and longer than its effect) has a stuck flag
 BP_REUSE_S = 45 * 60  # blueprint progress saved this recently is used after a restart (no hangar trip)
+# Stash Finder (stash.py)
+STASH_PLANET = "Aurora"    # where the stashes of a Vega ship are (user)
+DEATH_GAP_S = 30          # dead again within this long after the last time: the same death
+STASH_DESC = "$christmas2012.stash"
+LOCATOR_DRONE = "$drone.event.trackerdrone"
+STASH_UNIT = 10            # world units per unit of the drone's distance
+STASH_CELL_ERROR = 900     # a planning cell's point can be this far from the stash inside it
+STASH_FOUND_ERROR = 1100   # the drone's coordinates are whole percents of the map (1,536 units)
+STASH_SPOT = 2500          # places closer together than this are one spot
+STASH_MIDDLE_PULL = 0.3    # how much a place nearer the map's middle is preferred
+STASH_READINGS_MAX = 12
+STASH_ARRIVED = 1000       # at the target: wait for the scan (it finds the stash within 5,000)
+STASH_LABEL = "the stash"  # move label: long, quick clicks like an escape
+STASH_LOOT_RADIUS = 3000   # drops this close to a destroyed stash are its loot
+STASH_CLOSE = 700          # the stash is shot on the way to this distance (its loot falls within ~300 of it)
+STASH_DETOUR_SHARE = 1.4   # around a dangerous enemy: at most this times the direct way ...
+STASH_DETOUR = 10000       # ... plus this
+STASH_FRONT = 500          # it flies to this far in front of the stash
+STASH_RUN = (9000, 16000)  # chased with no place to go: run to a spot this far away
+STASH_DROP_S = 5           # its loot shows about 1 s after it blew up
+STASH_LOOT_S = 60          # ...for this long
+STASH_HEAL_BELOW = 0.5     # shaken off below this hull with the repair cooling down: wait for it out of reach
+STASH_BOOST_MIN = 5000    # the afterburner only with at least this far to fly (it would overshoot)
+STASH_REPAIR_BELOW = 0.7    # with this many attackers on a stash trip the repair is pressed below this hull
+STASH_REPAIR_ATTACKERS = 3
+STASH_CALM_S = 3.0         # no hit for this long counts as shaken off
+STASH_SILENT_SCANS = 4     # no report for this many scans (Drone.scan_s): the drone is switched off and on
+STASH_RESTARTS_MAX = 3
+STASH_LOST_MAX = 5         # times no place was reachable for one stash before the bot stops
 IGNORE_LIST_MODES = ("patrol", "park", "wander")  # the ignore list holds fully only in these modes
 LEARNED_AREAS_MAX = 12  # patrol points from learned places of the sought enemies (no site spawn areas)
 SEEK_TARGET_MAX = 12000  # seek modes: sought enemies further than this are left to the patrol

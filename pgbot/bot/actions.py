@@ -1,4 +1,4 @@
-"""Keys, skills and hotkeys, clicks and UI checks (screenshots, tabs, labels).
+"""Keys, skills and hotkeys, clicks and UI steps (widgets read from memory, game/ui.py).
 
 A mixin of Bot (core.py): its methods use the bot's state and each other's methods."""
 import math
@@ -49,6 +49,11 @@ class ActionsMixin:
         desc = getattr(item, "desc", None) or ""
         if not item.hotkey:
             return False  # not on the action bar
+        if item.energy_cost and self.energy_now is not None and self.energy_now < item.energy_cost:
+            # The client refuses it (not enough energy). A refused repair press still locked every other skill for
+            # its cast time, every 3 s, so at 0% the collector was never pressed (Terasa 2026-12-14 20:51; the
+            # collector costs 0, repair 157).
+            return False
         if "blaster" not in desc and self._running(item):
             return False
         now = time.monotonic()
@@ -204,18 +209,9 @@ class ActionsMixin:
                 self._debug("repair press did not take")
             self.repair_cast = None
 
-    def _click(self, spec, row=0):
-        x, y = self._point(spec, row)
-        self._debug(f"click UI {spec} row {row} at ({x:.0f}, {y:.0f})")
-        # UI elements react to the cursor resting on them first (HUD buttons do); a move 0.02 s before a 0.05 s press
-        # was often not taken: the first rescue attempt mostly failed, and at 17:07-17:08 three in a row (user: maybe
-        # the click is too short). Rest on it, then a longer press.
-        self.input.hover(x, y)
-        time.sleep(UI_HOVER_S)
-        self.input.click(x, y, "left", hold_s=UI_HOLD_S)
-
     def _snapshot(self, label):
-        """Save a screenshot of the game window to logs/ (for UI steps that went wrong). Sends nothing to the game."""
+        """Save a screenshot of the game window to logs/ as evidence for a later look ("stuck", "crash"). Never used
+        to decide anything; sends nothing to the game."""
         try:
             game = window.game_window(self.pid)
             image = capture(game.hwnd) if game else None
@@ -227,123 +223,197 @@ class ActionsMixin:
         except Exception as error:
             self._debug(f"screenshot failed: {error}")
 
-    def _fail(self, label, message):
-        """A StopBot for a UI step that went wrong, with a screenshot saved to logs/ (raise the result)."""
-        self._snapshot(label)
-        return StopBot(f"{message}; screenshot in logs/")
+    def _click_widget(self, widget):
+        """Click a widget's centre, its position read from memory (game/ui.py) once it has stopped moving: panels slide
+        in (the CONFIGURATION tab read at x 929 was at 813 a moment later; a starmap row was clicked outside itself,
+        2026-12-14 21:41). UI elements react to the cursor resting on them first (HUD buttons do; a move 0.02 s before
+        a 0.05 s press was often not taken): rest, then a longer press. False if it went away instead."""
+        widget = self._settled(widget)
+        if widget is None:
+            self._debug("click skipped: the widget is gone")
+            return False
+        x, y = widget.centre
+        self._debug(f"click {widget.name} {widget.caption[:30]!r} at ({x}, {y})")
+        self.input.hover(x, y)
+        time.sleep(UI_HOVER_S)
+        self.input.click(x, y, "left", hold_s=UI_HOLD_S)
+        return True
 
-    def _ui_shows(self, name):
-        """True if the game window shows a known UI piece (UI_CHECKS: reference image and where to look). Read from a
-        screenshot; sends nothing to the game. Used to check a panel before clicking into it (2026-11-12 12:52: the
-        Maintenance click did not register, the Repair click then landed in the Configuration item list and opened the
-        Item Shop, and the OK click selected a blaster there; a colour test could not tell the shop from the dialog)."""
+    def _settled(self, widget):
+        """The widget read again until its place and size are the same twice in a row (at most UI_SETTLE_S), or None
+        once it is no longer shown."""
+        deadline = time.monotonic() + UI_SETTLE_S
+        while True:
+            time.sleep(UI_SETTLE_STEP_S)
+            now = self.ui.reread(widget)
+            if now is None or not now.shown:
+                return None
+            if (now.x, now.y, now.w, now.h) == (widget.x, widget.y, widget.w, widget.h) \
+                    or time.monotonic() >= deadline:
+                return now
+            widget = now
+
+    def _ui_wait(self, find, timeout=UI_WAIT_S):
+        """Poll find() (a memory read of the UI) until it returns something: that, or None after `timeout`."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                found = find()
+            except Exception as error:  # widgets being rebuilt (zone change): read again
+                self._debug(f"UI read failed: {type(error).__name__}: {error}")
+                found = None
+            if found or time.monotonic() >= deadline:
+                return found or None
+            time.sleep(0.25)
+
+    def _ui_dump(self, why):
+        """Write the shown widgets to the debug log (name, place, caption), so a step that found nothing can be looked
+        at later. Nothing is clicked blindly instead."""
         try:
-            game = window.game_window(self.pid)
-            image = capture(game.hwnd) if game else None
+            shown = [f"{w.name} [{w.x},{w.y} {w.w}x{w.h}] {w.caption[:40]!r}" for w in self.ui.walk()]
+            self._debug("%s; UI shown (%d widgets):\n  %s" % (why, len(shown), "\n  ".join(shown[:UI_DUMP_MAX])))
         except Exception as error:
-            self._debug(f"screenshot failed: {error}")
-            return False
-        if image is None:
-            return False
-        reference = cv2.imread(str(UI_DIR / f"{name}.png"))
-        h, w = image.shape[:2]
-        x0, y0, x1, y1 = UI_CHECKS[name](w, h)
-        area = image[max(0, y0):y1, max(0, x0):x1]
-        if reference is None or area.shape[0] < reference.shape[0] or area.shape[1] < reference.shape[1]:
-            return False
-        score = float(cv2.matchTemplate(area, reference, cv2.TM_CCOEFF_NORMED).max())
-        self._debug(f"UI check {name}: match {score:.2f}")
-        return score >= UI_MATCH_MIN
+            self._debug(f"{why}; UI dump failed: {error}")
 
-    def _click_tab(self, name, fallback):
-        """Click a hangar panel tab found by its label (tab_<name>.png / tab_<name>_active.png) in the tab bar: some
-        hangars have a CONQUEST tab in front and every tab sits ~80 px further left (Ob 01:18: the fixed click hit
-        CONFIGURATION). The fixed position if the label is not found."""
-        spot = self._find_tab(name)
-        if spot is not None:
-            self.input.hover(*spot)
-            time.sleep(UI_HOVER_S)
-            self.input.click(spot[0], spot[1], "left", hold_s=UI_HOLD_S)
-            return
-        self._click(fallback)
+    def _ui_fail(self, message):
+        """A StopBot for a UI step whose widget was not found in memory, with the shown widgets in the debug log."""
+        self._ui_dump(message)
+        return StopBot(f"{message} (shown widgets in the debug log)")
 
-    def _hangar_panel_open(self):
-        """The hangar panel (Space) is open: its tab labels show, whichever tab is active (the Maintenance-active
-        image did not match with CONFIGURATION active, Space then closed the open panel; Ob 01:22)."""
-        return self._find_tab("maintenance") is not None or self._find_tab("hangar") is not None
+    def _close_window(self, window):
+        """Close a game window (Drone Setup, ...) by its title-bar close button; True once it is gone (memory)."""
+        button = self.ui.close_button(window)
+        if button is None:
+            return False
+        self._click_widget(button)
+        return bool(self._ui_wait(lambda: self.ui.find(window.name) is None, 1.5))
 
-    def _find_label(self, files, area):
-        """(x, y) of the best match of any of these UI images (UI_DIR) inside area(w, h), or None."""
-        try:
-            game = window.game_window(self.pid)
-            image = capture(game.hwnd) if game else None
-        except Exception:
+    def _context_tabs(self):
+        """{caption: tab button} of the right-hand panel (ContextPanel: hangar CONFIGURATION / MAINTENANCE / HANGAR,
+        starmap DESTINATIONS, gate STARGATE); {} while it is closed."""
+        panel = self.ui.find("ContextPanel")
+        if panel is None:
+            return {}
+        return {w.caption.strip(): w for w in self.ui.walk(panel)
+                if w.name.endswith("_Button") and w.caption.strip().isupper()}
+
+    def _close_message(self):
+        """Close a message box that only informs (one button) and return its text; None without one. A question (two
+        buttons) is left to the step that asked it."""
+        box = self.ui.dialog()
+        if box is None or len(box[1]) != 1:
             return None
-        if image is None:
-            return None
-        h, w = image.shape[:2]
-        x0, y0, x1, y1 = area(w, h)
-        region = image[y0:y1, x0:x1]
-        best = None
-        for file in files:
-            ref = cv2.imread(str(UI_DIR / file))
-            if ref is None or region.shape[0] < ref.shape[0] or region.shape[1] < ref.shape[1]:
+        self._debug(f"the game says '{box[0]}'")
+        self._click_widget(box[1][0])
+        return box[0]
+
+    def _close_context_panel(self):
+        """Close the right-hand panel (Space toggles it) if it is open."""
+        if not self._side_panel(False):
+            self._debug("the right-hand panel did not close")
+        time.sleep(0.6)  # the game hides it 0.5 s after the flag drops
+
+    def _side_panel(self, want_open):
+        """Open or close the right-hand panel with Space, judged by the game's own flag (Ui.side_panel_open), not by
+        what shows: Space flips the flag, so a flag left set while the panel is hidden takes two presses to show it.
+        True once the flag is as wanted (and the panel shows when opening). A press that does not flip the flag is
+        logged with what holds the keyboard focus."""
+        for _ in range(3):
+            flag = self.ui.side_panel_open()
+            shown = self.ui.find("ContextPanel") is not None
+            if flag is None:
+                flag = shown
+            if flag == want_open and (shown or not want_open):
+                return True
+            if flag and not shown:
+                self._debug("the game counts the right-hand panel as open while it is hidden: Space twice")
+            self._key("SPACE")
+            if self._ui_wait(lambda: self.ui.side_panel_open() is (not flag), 1.5) is None:
+                focus = self.ui.key_focus()
+                self._debug(f"Space did not toggle the right-hand panel (keyboard focus: "
+                            f"{focus.name if focus else 'none'})")
+        flag = self.ui.side_panel_open()
+        return flag is want_open and (self.ui.find("ContextPanel") is not None or not want_open)
+
+    def _panel_tab(self, caption, ready):
+        """Show the right-hand panel's tab `caption` and return ready() (a memory read of the tab's content) once it
+        is there. StopBot if the tab or its content does not show."""
+        found = ready()
+        if found:
+            return found
+        for _ in range(2):
+            self._side_panel(True)
+            tab = self._ui_wait(lambda: self._context_tabs().get(caption))
+            if tab is None:
                 continue
-            _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(region, ref, cv2.TM_CCOEFF_NORMED))
-            if best is None or score > best[0]:
-                best = (score, x0 + loc[0] + ref.shape[1] // 2, y0 + loc[1] + ref.shape[0] // 2)
-        if best is not None and best[0] >= UI_MATCH_MIN:
-            return best[1], best[2]
+            self._click_widget(tab)
+            found = self._ui_wait(ready)
+            if found:
+                return found
+        raise self._ui_fail(f"the {caption} tab did not show")
+
+    def _scroll_into_view(self, view, find):
+        """Scroll a list (a ScrollView widget) until the click point of find() (re-read after every step) lies well
+        inside the list; the widget, or None. Not the whole widget: the last row can stick out at the end of the list
+        (Aurora by 2 px after 80 clicks, 2026-12-17 19:42).
+        The VScroll's children (hangar ship list, 2026-12-18): an arrow button at each end (15 x 17), the thumb, and
+        the track in two buttons split at the thumb's middle. An arrow moves 16 px, a click on the track beside the
+        thumb a page (370 px measured): the far rows of a 55-ship list (2,145 px) took more than 80 arrow clicks
+        (16:17:27 paused). So the track pages while the row is more than half a list height away, the arrows do the
+        rest (live: the last of 55 ships in view after 25 clicks with a full list height, first-to-last)."""
+        view = self._settled(view) or view
+        bar = next((c for c in self.ui.children(view) if c.shown and c.name.endswith("_VScroll")), None)
+        for _ in range(SCROLL_CLICKS_MAX):
+            widget = find()
+            if widget is None:
+                return None
+            y = widget.centre[1]
+            top, bottom = view.y + SCROLL_MARGIN, view.y + view.h - SCROLL_MARGIN
+            if top <= y <= bottom:
+                return widget
+            if bar is None:
+                return None
+            down = y > bottom
+            point = self._scroll_point(bar, down, far=(y - bottom if down else top - y) > view.h // 2)
+            if point is None:
+                return None
+            self.input.click(*point, "left", hold_s=UI_HOLD_S)
+            time.sleep(SCROLL_STEP_S)
         return None
 
-    def _click_at(self, spot):
-        self.input.hover(*spot)
-        time.sleep(UI_HOVER_S)
-        self.input.click(spot[0], spot[1], "left", hold_s=UI_HOLD_S)
+    def _scroll_point(self, bar, down, far):
+        """Where to click a VScroll: on the track beside the thumb (a page) when `far` and there is track left in
+        that direction, else on the arrow at that end; None without one."""
+        parts = [c for c in self.ui.children(bar) if c.shown and c.name.endswith("_Button")]
+        arrows = [b for b in parts if b.h < bar.h // 2
+                  and (b.y + b.h == bar.y + bar.h if down else b.y == bar.y)]
+        if not arrows:
+            return None
+        arrow = min(arrows, key=lambda b: b.h)
+        if far:
+            # The track's two buttons meet at the thumb's middle (live: 80-277, 277-373, thumb 255-299).
+            inner = [b for b in parts if b not in arrows and b.h < bar.h - 1]
+            thumb = next((c for c in inner if any(o is not c and abs(o.y + o.h - c.centre[1]) <= 1 for o in inner)),
+                         None)
+            if thumb is not None:
+                lo, hi = (thumb.y + thumb.h, arrow.y) if down else (arrow.y + arrow.h, thumb.y)
+                if hi - lo >= 6:
+                    return bar.x + bar.w // 2, (lo + hi) // 2
+        return arrow.centre
 
     def _load_color_patterns(self):
         """In a hangar: CONFIGURATION -> Color Pattern, so the client loads the color pattern item data (ids of
         "Ink", "Crossed Strings", ... are in memory nowhere else; user: identify them). Closes the panel again."""
-        if not self._hangar_panel_open():
-            self._key("SPACE")
-            time.sleep(1.5)
-        tab = self._find_label(["tab_configuration_active.png"], lambda w, h: (w - 700, 20, w - 120, 75))
-        if tab is not None:
-            self._click_at(tab)
-            time.sleep(1.0)
-        entry = self._find_label(["menu_color_pattern.png"], lambda w, h: (w - 720, 60, w - 250, 300))
-        if entry is None:
-            self._debug("color patterns: the Color Pattern entry was not found")
-        else:
-            self._click_at(entry)
-            time.sleep(2.0)
-        self._key("SPACE")
-        time.sleep(0.8)
-
-    def _find_tab(self, name):
-        """(x, y) of a hangar panel tab's label in the tab bar, or None."""
+        def entry():
+            names = [w for w in self.ui.find_end("ItemName") if w.caption == "Color Pattern"]
+            return self.ui.sibling(names[0], "ItemName", "ItemButton") if names else None
         try:
-            game = window.game_window(self.pid)
-            image = capture(game.hwnd) if game else None
-        except Exception:
-            image = None
-        if image is not None:
-            h, w = image.shape[:2]
-            x0, y0 = w - 700, 20
-            area = image[y0:75, x0:w - 120]
-            best = None
-            for suffix in ("", "_active"):
-                ref = cv2.imread(str(UI_DIR / f"tab_{name}{suffix}.png"))
-                if ref is None or area.shape[0] < ref.shape[0] or area.shape[1] < ref.shape[1]:
-                    continue
-                result = cv2.matchTemplate(area, ref, cv2.TM_CCOEFF_NORMED)
-                _, score, _, loc = cv2.minMaxLoc(result)
-                if best is None or score > best[0]:
-                    best = (score, x0 + loc[0] + ref.shape[1] // 2, y0 + loc[1] + ref.shape[0] // 2)
-            if best is not None and best[0] >= UI_MATCH_MIN:
-                self._debug(f"{name} tab found at ({best[1]}, {best[2]}), match {best[0]:.2f}")
-                return best[1], best[2]
-        return None
+            button = self._panel_tab("CONFIGURATION", entry)
+            self._click_widget(button)
+            time.sleep(2.0)
+        except StopBot as error:
+            self._debug(f"color patterns: {error}")
+        self._close_context_panel()
 
     def _warn_once(self, key, text):
         if key not in self.warned:

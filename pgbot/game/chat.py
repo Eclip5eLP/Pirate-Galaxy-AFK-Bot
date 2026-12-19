@@ -6,17 +6,18 @@ Found 2026-11-19 (docs/NOTES.md, decompiled client class_1114 "aob" / class_651 
   (new lines are appended, expired ones removed from the front). Each entry (byte$if) has the name of its MyGUI Edit
   widget (AU), a timer (AS, com/splitscreen/py, AtomicLong Xa = game clock ms + 300,000 when the line came in;
   reset to +500 ms while it fades out, flag AT) and its height.
-- The client caches widgets by name hash: component com/splitscreen/switch -> as (instanceof) -> cE (j) -> dT
-  (SoftReference) -> referent (TIntObjectHashMap: String.hashCode -> org/mygui/Edit). The Edit's int field dnf is the
-  native MyGUI widget, and its text (UTF-16) is at [[[widget + 0x8] + 0x110] + 0x64] (same for all 9 lines checked).
+- Each line's Edit widget is found by name and its text read by game/ui.py (the client's widget cache by name hash;
+  the text is the native MyGUI widget's caption).
 - Line text: optional channel tag ("#b750ff[clan] "), optional sender place ("#888888[Gazica] ", only when the sender
   is in another zone, redrawn as they move), then "#DDDDFFsender: #FFFFFFmessage". No channel tag: Global.
-- The heap holds several old chat objects (one per HUD); the live one is the one whose widget names are all in the
-  live cache. It is looked up by a heap scan when the cached one stops matching.
+- The heap holds several old chat objects (one per HUD). The live one is reached directly (2026-11-26, live_chat):
+  registry atp.cL -> component dh (class_1441) -> qV (dl, class_599) -> ArrayList rh of dj (class_600) -> qY, the
+  last com/splitscreen/atp (the game screen, class_921; what atp.cX(ee) returns) -> bHK (aob). The heap scan it
+  replaced needed chat lines on screen (~6 s, at most every 30 s): with none shown it found nothing and sending
+  failed with "the chat bar is not found in memory" about 4 times in 5 (user).
 Earlier attempts (UTF-8 copies of the lines found by their format) had no order: stale copies, no list.
 """
 import re
-import struct
 import threading
 import time
 import collections
@@ -24,13 +25,14 @@ import collections
 from ..mem import java
 from ..mem.jvm import JVM
 from ..mem.process import Process
+from .ui import Ui
 
 CHAT_CLASS = "com/splitscreen/aob"
 SCAN_S = 3.0           # how often the chat list is read
-RESCAN_S = 30.0        # at most this often the heap is searched for the live chat object
 KEEP = 60              # lines kept
 LIFETIME_MS = 300_000  # quick chat lines stay this long (the timer is arrival + this)
-TEXT_CHAIN = (0x8, 0x110, 0x64)
+BAR_TRIES = 6          # chat bar reads before giving up (bar_state)
+BAR_RETRY_S = 0.5
 CHANNEL_NAMES = {"clan": "Clan", "alliance": "Alliance", "global": "Global"}
 # The chat bar's channel list (aob.aWl, in the drop-down's order; aob.selectedChat is the shown one), by class:
 # qq Alliance (#5050FF), yr Global, abq Clan (#b750ff), abe a private chat (#f68812), titled with the other player's
@@ -92,123 +94,105 @@ def read_channels(jvm, chat, errors=None):
     return out
 
 
-def bar_state(jvm, chat):
+def game_screen(jvm):
+    """Address of the live game screen (atp, class_921) through the registry (module docstring), or None (e.g. during
+    a zone change). Read fresh on every call: the garbage collector moves objects, a zone change builds a new screen.
+    Also used for the toasts (game/toasts.py)."""
+    from .state import GameReader
+    components = GameReader(jvm)._components(jvm.get_static("com/splitscreen/atp", "cL"))
+    lister = components.get("com/splitscreen/dh")
+    if not lister:
+        return None
+    screen = None
+    for entry in java.array_list(jvm, jvm.get(jvm.get(lister, "qV"), "rh")):
+        obj = jvm.get(entry, "qY") if entry else 0
+        if obj and jvm.class_name(obj) == "com/splitscreen/atp":
+            screen = obj  # the client returns the last one (dl.do(Class, list) walks the list backwards)
+    return screen
+
+
+def live_chat(jvm):
+    """Address of the live chat object (aob) on the game screen, or None. Read fresh on every call."""
+    screen = game_screen(jvm)
+    chat = jvm.get(screen, "bHK") if screen else 0
+    return chat if chat and jvm.class_name(chat) == CHAT_CLASS else None
+
+
+def bar_state(jvm, tries=BAR_TRIES):
     """(channels, selected index) of the chat bar, from memory (aob.aWl and aob.selectedChat; the Up / Down keys
-    move selectedChat, see bot/chatsend.py). Raises LookupError when the address no longer holds the chat object."""
-    try:
-        found = chat is not None and jvm.class_name(chat) == CHAT_CLASS
-    except Exception:
-        found = False  # moved by the garbage collector: the watcher finds it again
-    if not found:
-        raise LookupError("the chat bar is not found in memory (try again in a few seconds)")
-    selected = jvm.get(chat, "selectedChat")
-    if not isinstance(selected, int):
-        raise LookupError("the chat bar's selected channel is not readable")
-    return read_channels(jvm, chat), selected
+    move selectedChat, see bot/chatsend.py). The chat object is looked up fresh each time (live_chat). A read that
+    fails (an object moved mid-read, a screen being rebuilt) is tried again a few times before LookupError."""
+    last = None
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(BAR_RETRY_S)
+        try:
+            current = live_chat(jvm)
+            if current is None:
+                last = "the chat bar is not found in memory (no game screen)"
+                continue
+            selected = jvm.get(current, "selectedChat")
+            if not isinstance(selected, int):
+                last = "the chat bar's selected channel is not readable"
+                continue
+            return read_channels(jvm, current), selected
+        except Exception as error:
+            last = f"chat bar read failed: {type(error).__name__}: {error}"[:200]
+    raise LookupError(last)
 
 
 class ChatReader:
-    """Reads the quick chat list. update() may scan the heap (a few seconds): call it from a worker thread."""
+    """Reads the quick chat list (call update() from a worker thread)."""
 
     def __init__(self, process):
         self.process = process
         self.jvm = JVM(process)
+        self.ui = Ui(self.jvm)
         self.channel_error = None  # why a private chat's name could not be read (last time)
-        self.chat = None          # address of the live chat object
-        self.scanned_at = -1e9
-        self.seen = {}            # (widget name, text) -> first seen (time.time())
         self.lines = collections.deque(maxlen=KEEP)
 
-    def _widgets(self):
-        """{name hash: org/mygui/Edit} of the live widget cache."""
-        from .state import GameReader
+    def _entries(self, chat):
+        """[(timer ms, fading, Widget)] of the chat object's quick chat list, oldest first; lines whose widget is not
+        in the client's widget cache (yet) are left out."""
         jvm = self.jvm
-        components = GameReader(jvm)._components(jvm.get_static("com/splitscreen/atp", "cL"))
-        holder = jvm.get(jvm.get(components["com/splitscreen/switch"], "as"), "cE")
-        ref = jvm.get(holder, "dT")
-        referent = jvm.get(ref, "referent") if ref else 0
-        return java.tint_object_map(jvm, referent) if referent else {}
-
-    def _entries(self, chat, cache):
-        """[(name, timer ms, fading, Edit)] of a chat object's quick chat list, or None if it is not the live one."""
-        jvm = self.jvm
-        if jvm.class_name(chat) != CHAT_CLASS:
-            return None
         out = []
         for entry in java.array_list(jvm, jvm.get(jvm.get(chat, "aWi"), "AC")):
             name = java.string(jvm, jvm.get(entry, "AU"))
-            edit = cache.get(java.java_hash(name)) if name else None
-            if not edit:
-                return None
-            timer = jvm.get(jvm.get(jvm.get(entry, "AS"), "Xa"), "value")
-            out.append((name, timer, bool(jvm.get(entry, "AT")), edit))
+            widget = self.ui.cached(name) if name else None
+            if widget is not None:
+                timer = jvm.get(jvm.get(jvm.get(entry, "AS"), "Xa"), "value")
+                out.append((timer, bool(jvm.get(entry, "AT")), widget))
         return out
 
-    def _find_chat(self, cache):
-        from .blueprints import BlueprintBook
-        jvm = self.jvm
-        self.scanned_at = time.monotonic()
-        info = jvm.find_class(CHAT_CLASS)
-        if info is None:
-            return None
-        best, best_t = None, -1
-        for oop in BlueprintBook(self.process)._scan(jvm, struct.pack("<I", info.address), jvm._klass_ptr_at):
-            try:
-                entries = self._entries(oop, cache)
-            except Exception:
-                continue
-            if entries:
-                newest = max(t for _, t, _, _ in entries)
-                if newest > best_t:
-                    best, best_t = oop, newest
-        return best
-
-    def _text(self, edit):
-        address = self.jvm.get(edit, "dnf")
-        for offset in TEXT_CHAIN:
-            address = struct.unpack("<I", self.process.read(address + offset, 4))[0]
-            if not address:
-                return None
-        data = self.process.read(address, 1200)
-        end = 0
-        while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
-            end += 2
-        return data[:end].decode("utf-16-le", "replace")
-
     def channels(self):
-        """[{"row", "channel", "name"}] of the chat bar's drop-down, in its order (read_channels). [] before the chat
-        object is found."""
-        if self.chat is None:
+        """[{"row", "channel", "name"}] of the chat bar's drop-down, in its order (read_channels). [] when the chat
+        object is not found."""
+        try:
+            chat = live_chat(self.jvm)
+        except Exception:
+            chat = None
+        if chat is None:
             return []
         errors = []
-        out = read_channels(self.jvm, self.chat, errors)
+        out = read_channels(self.jvm, chat, errors)
         if errors:
             self.channel_error = errors[-1]
         return out
 
     def update(self):
         """Read the list; new lines are appended to self.lines in display order. Returns them."""
-        cache = self._widgets()
-        entries = None
-        if self.chat is not None:
-            try:
-                entries = self._entries(self.chat, cache)
-            except Exception:
-                entries = None
-        if entries is None:
-            if time.monotonic() - self.scanned_at < RESCAN_S:
-                return []
-            self.chat = self._find_chat(cache)
-            if self.chat is None:
-                return []
-            entries = self._entries(self.chat, cache) or []
+        # Looked up every read (a zone change builds a new screen, the garbage collector moves objects).
+        chat = live_chat(self.jvm)
+        if chat is None:
+            return []
+        try:
+            entries = self._entries(chat)
+        except Exception:
+            entries = []  # the object moved mid-read: next read
         now = time.time()
         shown = []
-        for name, timer, fading, edit in entries:
-            try:
-                raw = self._text(edit)
-            except Exception:
-                continue
+        for timer, fading, widget in entries:
+            raw = widget.raw_caption
             # A fading or reused widget can point at freed memory (garbage text, 14:03 on the page): only real
             # chat lines count.
             if not raw or not raw.startswith("#") or not BODY.search(raw):
@@ -261,7 +245,6 @@ class ChatWatcher:
         self._lock = threading.Lock()
         self._recent = []
         self._channels = []
-        self.chat_address = None  # the live chat object (aob) as last found; read with bar_state by the sender
         self.errors = 0
         self.last_error = None  # why the last read failed (logged once by the app)
         self.thread = threading.Thread(target=self._run, name="chat", daemon=True)
@@ -290,7 +273,6 @@ class ChatWatcher:
                     reader.update()
                     with self._lock:
                         self._recent = list(reader.lines)
-                    self.chat_address = reader.chat
                 except Exception as error:
                     self.errors += 1
                     self.last_error = f"lines: {type(error).__name__}: {error}"[:200]

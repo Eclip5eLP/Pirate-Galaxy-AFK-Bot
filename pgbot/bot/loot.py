@@ -190,6 +190,7 @@ class LootMixin:
         if nav is not None and target.distance > cfg.collect_range and not at_route_end and (
                 stalled or target.distance > 1200 and (
                     not nav.line_clear(start, (target.x, target.y))
+                    or not nav.order_free(start, (target.x, target.y))
                     or nav.line_room(start, (target.x, target.y)) < COLLECT_WALL_ROOM)):
             self._move_toward(world, target.x, target.y, GOLD_LABEL if gold else "the pickup")
             return False

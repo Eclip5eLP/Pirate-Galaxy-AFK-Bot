@@ -16,6 +16,8 @@ MOVES = [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
          (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414)]  # (dx, dy, cost) of the 8 grid steps
 GRID = 256                  # planning grid: 153600 / 256 = 600 world units per cell
 CLEARANCE_PX = 2            # wall margin on the 1024 px map (about 300 world units)
+WAY_ROUND_PX = 40  # how far around the ship the way past a wall edge is searched (6,000 units)
+ORDER_BACK_PX = 3  # a fly order blocked by a wall ends this many map pixels before it (the client's own value)
 PREFER_PX = 4               # cells within about 600 of a wall are open but cost extra (routes keep to the middle)
 NEAR_WALL_COST = 1.5        # extra cost per near-wall cell
 
@@ -55,6 +57,7 @@ class NavMap:
             raw = cv2.resize(raw, (size, size), interpolation=cv2.INTER_NEAREST)
         self.size = raw.shape[0]
         self.blocked_fine = raw > 127
+        self.walls = self.blocked_fine  # the map as the game has it (order_target), without any padding
         factor = self.size // GRID
         # Planets without terrain (asteroid fields): the collision map is the rocks' outline at the flight level, a
         # hard edge whose 3D rock reaches past it. Routes there ran along the outline and the ship scraped and stuck on
@@ -90,6 +93,7 @@ class NavMap:
         self.cell_points = np.stack(((gx * factor + best % factor + 0.5) * self.fine_world - assets.MAP_OFFSET,
                                      (gy * factor + best // factor + 0.5) * self.fine_world - assets.MAP_OFFSET),
                                     axis=2)
+        self.links = self._find_links()
         # Terrain heights: <planet>.0.0.jp2, 16 bit, scaled to 0..ScaleY from the planet's own cfg. Gemini3 has 19,200
         # (object heights = map height + 125-140); Draconis2 (Mantis Hive) has 38,400: with the Gemini value the ground
         # sat 12,000 under the ship and no click point was ever found (2026-11-11).
@@ -206,6 +210,61 @@ class NavMap:
         iy, ix = np.unravel_index(int(window.argmax()), window.shape)
         return (x0 + ix + 0.5) * step - assets.MAP_OFFSET, (y0 + iy + 0.5) * step - assets.MAP_OFFSET
 
+    def _find_links(self):
+        """{(dx, dy): grid} of the steps between neighbouring cells that exist on the game's own map. A cell is open
+        unless all of it is near a wall, so a thin closed wall (Aurora (1200, 55600), 2 pixels) lay between two open
+        cells and routes were planned through it; the ship then flew against it until the goal was given up
+        (2026-12-17). Only such steps are closed: where the straight line between the cells' points hits a wall, the
+        ground around both is searched for any gap."""
+        pixels = np.floor((self.cell_points + assets.MAP_OFFSET) / self.fine_world).astype(int)  # (x, y) per cell
+        links, factor = {}, self.size // GRID
+        for dx, dy, _ in MOVES:
+            if (-dx, -dy) in links:  # the same steps the other way round
+                links[dx, dy] = np.roll(links[-dx, -dy], (-dy, -dx), axis=(0, 1))
+                continue
+            open_here = ~self.blocked & ~np.roll(self.blocked, (-dy, -dx), axis=(0, 1))
+            if dx:
+                open_here[:, -1 if dx > 0 else 0] = False
+            if dy:
+                open_here[-1 if dy > 0 else 0, :] = False
+            there = np.roll(pixels, (-dy, -dx), axis=(0, 1))
+            hit = np.zeros_like(open_here)
+            for share in np.linspace(0.0, 1.0, 4 * factor + 1):
+                at = np.rint(pixels + (there - pixels) * share).astype(int).clip(0, self.size - 1)
+                hit |= self.walls[at[..., 1], at[..., 0]]
+            for cy, cx in np.argwhere(open_here & hit):
+                open_here[cy, cx] = self._joined(pixels[cy, cx], there[cy, cx])
+            links[dx, dy] = open_here
+        return links
+
+    def _joined(self, a, b):
+        """True if two map pixels close together are connected over open ground around them."""
+        margin = self.size // GRID
+        low = np.maximum(np.minimum(a, b) - margin, 0)
+        high = np.maximum(a, b) + margin + 1
+        free = (~self.walls[low[1]:high[1], low[0]:high[0]]).astype(np.uint8)
+        _, labels = cv2.connectedComponents(free, connectivity=8)
+        here, there = labels[a[1] - low[1], a[0] - low[0]], labels[b[1] - low[1], b[0] - low[0]]
+        return bool(here and here == there)
+
+    def _entry_cell(self, x, y):
+        """The open cell a route starts or ends with for a world point: its own or the nearest one on the same side of
+        the walls (a thin wall can run through a cell)."""
+        cell = self.nearest_open(self.to_cell(x, y))
+        if cell is None:
+            return None
+        pixel = np.array([int((v + assets.MAP_OFFSET) / self.fine_world) for v in (x, y)]).clip(0, self.size - 1)
+
+        def joined(c):
+            return self._joined(pixel, np.array([int((v + assets.MAP_OFFSET) / self.fine_world)
+                                                 for v in self.to_world(c)]))
+        if self.walls[pixel[1], pixel[0]] or joined(cell):
+            return cell
+        around = [(cell[0] + dx, cell[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
+        around = [c for c in around if 0 <= c[0] < GRID and 0 <= c[1] < GRID and not self.blocked[c[1], c[0]]]
+        around.sort(key=lambda c: math.dist(self.to_world(c), (x, y)))
+        return next((c for c in around if joined(c)), cell)
+
     def room(self, x, y):
         """Distance from a world point to the nearest mapped wall (0 outside the map or on a wall)."""
         px, py = int((x + assets.MAP_OFFSET) / self.fine_world), int((y + assets.MAP_OFFSET) / self.fine_world)
@@ -237,7 +296,7 @@ class NavMap:
 
     def reachable(self, start, radius):
         """Open cells connected to start (flood fill) whose centre lies within radius of start."""
-        origin = self.nearest_open(self.to_cell(*start))
+        origin = self._entry_cell(*start)
         if origin is None:
             return set()
         limit = (radius / self.cell_world) ** 2
@@ -247,13 +306,91 @@ class NavMap:
             cx, cy = queue.pop()
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 nx, ny = cx + dx, cy + dy
-                if (nx, ny) in seen or not (0 <= nx < GRID and 0 <= ny < GRID) or self.blocked[ny, nx]:
+                if (nx, ny) in seen or not (0 <= nx < GRID and 0 <= ny < GRID) or self.blocked[ny, nx] \
+                        or not self.links[dx, dy][cy, cx]:
                     continue
                 if (nx - origin[0]) ** 2 + (ny - origin[1]) ** 2 > limit:
                     continue
                 seen.add((nx, ny))
                 queue.append((nx, ny))
         return seen
+
+    def order_target(self, ship, click):
+        """Where the game really flies the ship for a ground click: it walks the straight line on the collision map and
+        at the first wall pixel takes the point ORDER_BACK_PX pixels before it (client class_1410.method_6787). With a
+        wall closer than that the target is the ship's own place: every such click did nothing, the ship stood still
+        for 5-27 s and was shot down ("the game flies it to" its own position, 2026-12-17 21:31:51)."""
+        scale = self.size / assets.MAP_SPAN
+        x, y = (int((v + assets.MAP_OFFSET) * scale) for v in ship)
+        x1, y1 = (min(self.size, max(0, int((v + assets.MAP_OFFSET) * scale))) for v in click)
+        dx, dy = abs(x1 - x), abs(y1 - y)
+        sx, sy = (1 if x < x1 else -1), (1 if y < y1 else -1)
+        error, passed = dx - dy, []
+        while 0 <= x < self.size and 0 <= y < self.size and not self.walls[y, x]:
+            if (x, y) == (x1, y1):
+                return tuple(click)
+            passed.append((x, y))
+            twice = error * 2
+            if twice >= -dy:
+                error -= dy
+                x += sx
+            if twice <= dx:
+                error += dx
+                y += sy
+        if not passed:
+            return self._off_wall(ship)
+        px, py = passed[max(0, len(passed) - 1 - ORDER_BACK_PX)]
+        return px / scale - assets.MAP_OFFSET, py / scale - assets.MAP_OFFSET
+
+    def way_round(self, ship, goal):
+        """World points of the shortest way from the ship to a point close by on the game's own map (150 units a pixel,
+        the planning grid has 600), a little away from walls; [] if there is none within WAY_ROUND_PX."""
+        scale = self.size / assets.MAP_SPAN
+        sx, sy, gx, gy = (int((v + assets.MAP_OFFSET) * scale) for v in (*ship, *goal))
+        low_x, low_y = max(0, sx - WAY_ROUND_PX), max(0, sy - WAY_ROUND_PX)
+        high_x, high_y = min(self.size, sx + WAY_ROUND_PX + 1), min(self.size, sy + WAY_ROUND_PX + 1)
+        if not (low_x <= gx < high_x and low_y <= gy < high_y) or self.walls[gy, gx]:
+            return []
+        came, cost, frontier = {(sx, sy): None}, {(sx, sy): 0.0}, [(0.0, (sx, sy))]
+        while frontier:
+            so_far, (x, y) = heapq.heappop(frontier)
+            if (x, y) == (gx, gy):
+                break
+            if so_far > cost[x, y]:
+                continue
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                nx, ny = x + dx, y + dy
+                if not (low_x <= nx < high_x and low_y <= ny < high_y) or self.walls[ny, nx]:
+                    continue
+                near = self.clearance[ny, nx] <= ORDER_BACK_PX * self.fine_world
+                new = so_far + math.hypot(dx, dy) * (2.0 if near else 1.0)
+                if new < cost.get((nx, ny), math.inf):
+                    cost[nx, ny], came[nx, ny] = new, (x, y)
+                    heapq.heappush(frontier, (new, (nx, ny)))
+        if (gx, gy) not in came:
+            return []
+        way, pixel = [], (gx, gy)
+        while pixel is not None:
+            way.append(tuple((v + 0.5) / scale - assets.MAP_OFFSET for v in pixel))
+            pixel = came[pixel]
+        return way[::-1]
+
+    def _off_wall(self, ship):
+        """The ship is on a wall pixel: whatever was clicked, the game sends it to the nearest open spot, searched in
+        16 directions in steps of 100 (class_1410.method_6788)."""
+        scale = self.size / assets.MAP_SPAN
+        for away in range(100, 5000, 100):
+            for turn in range(16):
+                spot = (ship[0] + away * math.cos(turn * math.pi / 8), ship[1] + away * math.sin(turn * math.pi / 8))
+                x, y = (int((v + assets.MAP_OFFSET) * scale) for v in spot)
+                if 0 <= x < self.size and 0 <= y < self.size and not self.walls[y, x]:
+                    return spot
+        return ship
+
+    def order_free(self, ship, click):
+        """True if the game flies the ship all the way to a click there (line_clear is coarser: a cell of 600 units
+        counts as open with a wall in it; right for planning, wrong for a single click)."""
+        return self.order_target(ship, click) == tuple(click)
 
     def line_room(self, a, b):
         """Smallest distance to a mapped wall along the straight line a-b (world units)."""
@@ -291,8 +428,8 @@ class NavMap:
                 cx = (x + assets.MAP_OFFSET) / self.cell_world - 0.5
                 cy = (y + assets.MAP_OFFSET) / self.cell_world - 0.5
                 blocked |= (xs - cx) ** 2 + (ys - cy) ** 2 <= (radius / self.cell_world) ** 2
-        start_cell = self.nearest_open(self.to_cell(*start))
-        goal_cell = self.nearest_open(self.to_cell(*goal))
+        start_cell = self._entry_cell(*start)
+        goal_cell = self._entry_cell(*goal)
         if start_cell is None or goal_cell is None:
             return None
         came = {start_cell: None}
@@ -326,6 +463,8 @@ class NavMap:
                 continue
             if dx and dy and (blocked[cy, nx] or blocked[ny, cx]):
                 continue  # no corner cutting
+            if not self.links[dx, dy][cy, cx]:
+                continue  # a wall too thin for the grid
             yield nx, ny, base + step + (NEAR_WALL_COST if self.near_wall[ny, nx] else 0.0) \
                 + self.learned_cost.get((nx, ny), 0.0)
 
@@ -353,7 +492,7 @@ class NavMap:
         if extra_blocked:
             blocked = blocked.copy()
             self._mark(blocked, extra_blocked)
-        start_cell = self.nearest_open(self.to_cell(*start))
+        start_cell = self._entry_cell(*start)
         came = {}
         if start_cell is None:
             return came, blocked
@@ -375,7 +514,7 @@ class NavMap:
     def route(self, tree, start, goal):
         """Route from the tree's start to goal (None if the tree does not reach it)."""
         came, blocked = tree
-        goal_cell = self.nearest_open(self.to_cell(*goal))
+        goal_cell = self._entry_cell(*goal)
         if goal_cell is None:
             return None
         return self._route(came, blocked, start, goal, goal_cell)

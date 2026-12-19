@@ -18,6 +18,10 @@ MODES = [
                                          "still fought."),
     ("bp_completion", "BP Completion", "Complete a star system's blueprints: hunts the enemies that drop the "
                                        "ones still missing, planet by planet. Progress is read in a hangar."),
+    ("stash", "Stash Finder", "Winter event: find the hidden stashes with the A036 Locator Drone, destroy them and "
+                              "collect the loot. Pick the planet the drone points to (empty: Aurora, for a Vega "
+                              "ship) and the ship with the drone equipped (empty: the current one). Attackers are "
+                              "still fought."),
     ("energy", "Collect Energy", "Fly between energy fields and collect orbs. Only attackers are fought."),
     ("fly", "Fly to Planet", "Fly to the chosen planet's orbit (through star gates if needed) and stop there."),
 ]
@@ -38,7 +42,7 @@ class Config:
     mode: str = "patrol"
     seek_enemies: str = ""          # comma separated enemy names for Seek Enemy
     seek_blueprint: str = ""        # blueprint name for Seek Blueprint
-    fly_planet: str = ""            # planet name (site data) for Fly to Planet
+    fly_planet: str = ""            # planet name (site data) for Fly to Planet and Stash Finder
     bp_system: str = ""             # star system for BP Completion (empty: the current one)
 
     # Learning (docs/LEARNING.md).
@@ -102,8 +106,13 @@ class Config:
                                         "way exists.")
     danger_names: str = _setting("", "Dangerous enemies", "Danger",
                                  hint="Comma separated; a name matches enemies containing all its words. No fight is "
-                                      "started on them (they are fought when they attack). Death Squads are found "
-                                      "by themselves (leader, Resurrector and their group on a patrol route).")
+                                      "started on them (they are fought when they attack). Stash Finder also flies "
+                                      "around them where it can and shoots them first once they have caught the "
+                                      "ship. Death Squads are found by themselves (leader, Resurrector and their "
+                                      "group on a patrol route).")
+    stash_deaths: int = _setting(1, "Stash Finder: stop after deaths", "Danger", "", 0, 50, 1,
+                                 hint="Stash Finder goes to orbit and stops after this many deaths in a run "
+                                      "(0: never).")
     ship: str = _setting("", "Ship", "Ship",
                          hint="The ship the bot flies (your own name or the ship's name, as listed in the hangar). "
                               "Empty: the current one. If another ship is active, the bot switches in the nearest "

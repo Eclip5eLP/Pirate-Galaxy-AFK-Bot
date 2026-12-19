@@ -319,9 +319,10 @@ class ControlApp:
                                       values=[name for name, _, _ in myzen.SYSTEM_LEVELS])
         self.sys_combo.pack(fill="x", pady=(3, 0))
         self.sys_combo.bind("<<ComboboxSelected>>", lambda _: self._mode_input_changed())
-        self._label(self.sys_frame, "Ship (empty: the current one)", "subtle", 8).pack(anchor="w", pady=(4, 0))
+        self.ship_frame = tk.Frame(self.mode_extra, bg=COLORS["panel"])  # BP Completion and Stash Finder
+        self._label(self.ship_frame, "Ship (empty: the current one)", "subtle", 8).pack(anchor="w", pady=(4, 0))
         self.ship_var = tk.StringVar(value=self.config.ship)
-        self.ship_combo = ttk.Combobox(self.sys_frame, textvariable=self.ship_var, font=(FONT, 10),
+        self.ship_combo = ttk.Combobox(self.ship_frame, textvariable=self.ship_var, font=(FONT, 10),
                                        values=self._ship_choices(), postcommand=self._refresh_ship_choices)
         self.ship_combo.pack(fill="x", pady=(3, 0))
         self.ship_combo.bind("<<ComboboxSelected>>", lambda _: self._mode_input_changed())
@@ -374,11 +375,15 @@ class ControlApp:
         self.bp_frame.pack_forget()
         self.fly_frame.pack_forget()
         self.sys_frame.pack_forget()
+        self.ship_frame.pack_forget()
         if mode == "bp_completion":
             self.sys_frame.pack(fill="x")
-        if mode == "fly":
+            self.ship_frame.pack(fill="x")
+        if mode in ("fly", "stash"):
             self.fly_frame.pack(fill="x")
             self._show_fly_info()
+        if mode == "stash":
+            self.ship_frame.pack(fill="x")
         elif mode == "seek_enemy":
             self.enemy_frame.pack(fill="x")
         elif mode == "seek_blueprint":
@@ -440,10 +445,14 @@ class ControlApp:
         self.fly_combo.configure(values=[n for n in names if text in myzen.normalize(n)] if text else names)
 
     def _show_fly_info(self):
-        if self.config.mode != "fly":
+        if self.config.mode not in ("fly", "stash"):
             return
         info = myzen.planet_info(self.config.fly_planet) if self.config.fly_planet else None
-        if info is None:
+        if self.config.mode == "stash":
+            text = (f"Stashes on {info['label']} in {info.get('system', '?')}" if info else
+                    "Empty: Aurora (the stashes of a Vega ship). Pick the planet the drone points to")
+            self.fly_info.configure(text=text, fg=COLORS["muted"])
+        elif info is None:
             self.fly_info.configure(text="Pick a planet from the list", fg=COLORS["muted"])
         else:
             self.fly_info.configure(text=f"{info['label']} in {info.get('system', '?')}; the bot stops in its orbit",
@@ -534,7 +543,8 @@ class ControlApp:
         self.data_note.pack(anchor="w")
         self.data_button = RoundedButton(row, "Update", self._update_data, COLORS["accent"], COLORS["panel"])
         self.data_button.pack(side="right")
-        self._label(card, "From The Hitchhiker's Guide to Pirate Galaxy (prelude-myzen.co.uk). Used by Seek Blueprint "
+        self._label(card, "From The Hitchhiker's Guide to Pirate Galaxy (pg.eclip5e.com/wiki API, the old "
+                          "prelude-myzen.co.uk site as fallback). Used by Seek Blueprint "
                           "and for energy fields the bot has not seen yet.", "subtle", 8,
                     wraplength=760).pack(anchor="w", pady=(8, 0))
         self._show_data_note()
@@ -1120,15 +1130,16 @@ class ControlApp:
 
         def send():
             from ..game import chat
+            from ..game.ui import Ui
             from ..input.background import BackgroundInput
             from ..mem.jvm import JVM
             from ..mem.process import Process
             entry["state"] = "typing"
             try:
                 with Process(pids[0]) as process:
-                    jvm, address = JVM(process), getattr(watcher, "chat_address", None)
-                    ChatSender(BackgroundInput(pids[0]), lambda: chat.bar_state(jvm, address)).send(channel,
-                                                                                                   entry["text"])
+                    jvm = JVM(process)
+                    ChatSender(BackgroundInput(pids[0]), Ui(jvm), lambda: chat.bar_state(jvm)).send(
+                        channel, entry["text"])
                 entry.update(state="typed", typed_at=time.time())
             except Exception as error:
                 entry.update(state="failed", detail=str(error)[:200])
@@ -1174,10 +1185,10 @@ class ControlApp:
         fly = args.get("fly_planet")
         if fly is not None:
             fly = str(fly).strip()
-            choices = {myzen.normalize(name): name for name in self._planet_choices()}
-            if fly and myzen.normalize(fly) not in choices:
+            choices = {myzen.place_key(name): name for name in self._planet_choices()}
+            if fly and myzen.place_key(fly) not in choices:
                 return False, f"mode refused: unknown planet {fly[:40]!r}"
-            fly = choices.get(myzen.normalize(fly), "")
+            fly = choices.get(myzen.place_key(fly), "")
         blueprint = args.get("seek_blueprint")
         if blueprint is not None:
             blueprint = str(blueprint).strip()[:200]
@@ -1216,7 +1227,8 @@ class ControlApp:
         detail = {"fly": self.config.fly_planet, "seek_blueprint": self.config.seek_blueprint,
                   "seek_enemy": self.config.seek_enemies,
                   "bp_completion": f"{self.config.bp_system or 'current system'}, "
-                                   f"{self.config.ship or 'current ship'}"}.get(mode, "")
+                                   f"{self.config.ship or 'current ship'}",
+                  "stash": f"{self.config.fly_planet or 'Aurora'}, {self.config.ship or 'current ship'}"}.get(mode, "")
         return True, f"mode set to {MODE_LABELS[mode]}" + (f" ({detail})" if detail else "")
 
     def _remote_set_setting(self, args):

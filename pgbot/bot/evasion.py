@@ -303,12 +303,18 @@ class EvasionMixin:
         if kept is not None and kept[0] == (round(sx), round(sy)) and time.monotonic() - kept[2] < STRIKE_KEEP_S:
             px, py = kept[1]
             if not any(math.hypot(px - x, py - y) < reach for x, y in world.strikes) and not any(
-                    math.hypot(px - t[0], py - t[1]) < STRIKE_SQUAD_KEEP for t in squad_now):
+                    math.hypot(px - t[0], py - t[1]) < STRIKE_SQUAD_KEEP for t in squad_now) and not any(
+                    math.hypot(px - u.x, py - u.y) < self._aggro_reach(u, False) for u in self._enemy_units(world)
+                    if not self._attacking(world, u)):
                 return self._dodge_move(world, kept[1])
         # Not back into the fight: a dodge to the spot nearest the ship took it back toward the attackers it was
         # retreating from (Vénar 14:53:24, death 14:53:40). Enemies near a spot cost like an escape through them, and
         # during a retreat the spot leans toward the retreat's target.
         enemies_now = [(u.x, u.y) for u in self._enemy_units(world)]
+        # Never into enemies that are not fighting yet: dodges into the aggro range of Signor groups pulled them in
+        # (Earth 2026-11-22 10:27, 11:57, 13:32: dodge, more attackers, death). No such spot: stay and take the hit.
+        passive = [(u.x, u.y, self._aggro_reach(u, False)) for u in self._enemy_units(world)
+                   if not self._attacking(world, u)]
         heading = self.flee_point if self.retreating and self.flee_point is not None else None
         # A straight, clear line first: the 13:22 dodge ran into a wall (user saw it live) and stayed in the blast.
         # Only if no spot has one, the one with the shortest way around walls.
@@ -319,6 +325,8 @@ class EvasionMixin:
             point = nav.open_point(tx, ty) if nav is not None else (tx, ty)
             if point is None or any(math.hypot(point[0] - x, point[1] - y) < reach for x, y in world.strikes):
                 continue
+            if any(math.hypot(point[0] - x, point[1] - y) < r for x, y, r in passive):
+                continue  # into a group that is not fighting yet
             # Not toward a squad member: out of the blast but into the squad is no escape.
             if any(math.hypot(point[0] - t[0], point[1] - t[1]) < min(STRIKE_SQUAD_KEEP, math.hypot(
                     world.x - t[0], world.y - t[1])) for t in squad_now):

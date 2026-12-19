@@ -4,7 +4,7 @@ A mixin of Bot (core.py): its methods use the bot's state and each other's metho
 import math
 import time
 
-from ..game import assets
+from ..game import assets, pointer
 from ..game.navmap import NavMap
 from .constants import *  # noqa: F401,F403
 from .util import _point_along, _segment_distance
@@ -79,6 +79,10 @@ class MovementMixin:
         self.stuck_spots = [s for s in self.stuck_spots if now - s[2] < STUCK_MEMORY_S][-20:] + [(*spot, now)]
         # Learning records it as one occasion; a route cost needs repeats on separate occasions (docs/LEARNING.md).
         self._learn(lambda learner: learner.stuck(world.planet_map, *spot, nav))
+        close = ", ".join(f"{assets.display_name(u.desc or u.name)} {u.distance:.0f}" for u in sorted(
+            (u for u in self._enemy_units(world) if u.distance < 5000), key=lambda u: u.distance)[:8])
+        self._debug(f"not moving: ship speed {world.speed}, held {world.held}, the game flies it to {world.move_target}, "
+                    f"click mode {pointer.click_mode(self.jvm)}; enemies near: {close or 'none'}")
         self._debug(f"stuck at ({world.x:.0f}, {world.y:.0f}); marking ({spot[0]:.0f}, {spot[1]:.0f}) as blocked")
         # No permanent "learned walls": at the Prosperous tunnel neck the ship was stuck because the camera sat inside
         # the wall and clicks hit the wall (user, 2026-11-11), not because of a missing wall; learning it would have
@@ -136,7 +140,8 @@ class MovementMixin:
         fleeing = label in ("safety", STRIKE_LABEL, STUN_LABEL)  # escapes pass enemies (a strike dodge is ~1,700 units)
         # Escapes (often with the afterburner) click further ahead and twice as often: with 2,200-unit clicks once a
         # second the boosted ship reached each point early and stopped, no faster than flying normally (user).
-        if now - self.last_move < (FLEE_CLICK_S if fleeing else 1.0):
+        fast = fleeing or label == STASH_LABEL
+        if now - self.last_move < (FLEE_CLICK_S if fast else 1.0):
             return True
         start = (world.x, world.y)
         if nav is not None:
@@ -157,10 +162,13 @@ class MovementMixin:
                 # nearly every route on crowded Mantis Hive counted as blocked (user: far too aggressive).
                 zones = self._path_zones(world, exclude={self.target_id}, margin=False)
                 route = None
-                for attempt in ((marks, zones), ((), zones), (marks, ()), ((), ())):
-                    route = nav.path(start, (x, y), *attempt)
-                    if route is not None:
-                        break
+                if label == STASH_LABEL:
+                    route = self._stash_route(nav, start, (x, y), marks, zones)
+                else:
+                    for attempt in ((marks, zones), ((), zones), (marks, ()), ((), ())):
+                        route = nav.path(start, (x, y), *attempt)
+                        if route is not None:
+                            break
                 # Keep going the way the ship is going: a re-plan that would turn it around while the current route
                 # still leads to the same goal is ignored. Routes of nearly equal length out of both ends of a passage
                 # took turns every second and the ship swung back and forth (run 01:19).
@@ -180,13 +188,14 @@ class MovementMixin:
                         turn = abs((math.degrees(math.atan2(ahead_new[1] - start[1], ahead_new[0] - start[0])
                                                  - math.atan2(ahead_old[1] - start[1], ahead_old[0] - start[0]))
                                     + 180) % 360 - 180)
-                        if turn > ROUTE_FLIP_DEG:
+                        if turn > ROUTE_FLIP_DEG and not (label == STASH_LABEL and zones and self._zones_crossed(
+                                rest, zones) > self._zones_crossed(route, zones)):
                             route = rest
                 clearing = label == "range of the target" and self.target_id in self.path_blockers
                 # Energy almost gone: the way to an energy field may pass enemies, no skill works without energy
                 # (user); only squads still count (checked below).
                 critical = label == "energy orbs" and self.energy_critical
-                if route is not None and zones and not fleeing and label != GOLD_LABEL and not clearing \
+                if route is not None and zones and not fast and label != GOLD_LABEL and not clearing \
                         and not critical:
                     # Only a way through enemies: take it if it pulls no more than the pull limit allows (they are
                     # fought on the way); giving every such target up left the bot standing still with 1,100
@@ -288,8 +297,12 @@ class MovementMixin:
                     self.progress = None
                     return False
                 self.route, self.route_goal, self.route_time = route, (x, y), now
-            # Next waypoint: the first one not yet reached.
-            while len(self.route) > 2 and math.hypot(self.route[1][0] - world.x, self.route[1][1] - world.y) < 500:
+            # Next waypoint: the first one not yet reached. One passed at a distance counts as reached once the way to
+            # the next is clear: at speed the ship missed a corner by more than 500, the kept old route led back to it,
+            # and the ship went back and forth there for 4-10 s (2026-12-17 19:35, 19:51).
+            # Not by distance alone: 500 before a corner the next leg was still behind the wall (2026-12-17 22:56).
+            while len(self.route) > 2 and (
+                    math.dist(self.route[1], start) < nav.fine_world or nav.order_free(start, self.route[2])):
                 self.route.pop(1)
             waypoint = self.route[1] if len(self.route) > 1 else (x, y)
             # The rest of the route from the ship: clicks go a hop ahead ALONG it, past corners, so the ship flows
@@ -314,21 +327,11 @@ class MovementMixin:
         if camera is None:
             return True
         self.input.refresh()
-        first_hop = FLEE_HOP if fleeing else self.config.move_hop
-        hops = (first_hop, first_hop / 2, first_hop / 4, self.config.move_hop / 4)
-        straight = [start, waypoint]
-        straight_length = math.hypot(waypoint[0] - world.x, waypoint[1] - world.y)
-        # Along the route first; straight at the next waypoint (the old way) if no point along it can be clicked.
-        candidates = [(path, min(distance, h)) for h in hops]
-        if len(path) > 2:
-            candidates += [(straight, min(straight_length, h)) for h in hops]
+        first_hop = FLEE_HOP if fast else self.config.move_hop
+        candidates = self._move_points(nav, path, first_hop)
         rejected = []  # why longer hops were not clicked (logged when a short hop is used)
         for line, hop in candidates:
             tx, ty = _point_along(line, hop)
-            # Cutting a corner must not cross terrain (the route keeps its wall margin; the straight click may not).
-            if nav is not None and line is path and len(path) > 2 and not nav.line_clear(start, (tx, ty)):
-                rejected.append(f"{hop:.0f} corner")
-                continue
             ground = self._click_height(nav, tx, ty, world)
             height = ground
             pixel = self._project_on(camera, tx, ty, height)
@@ -386,8 +389,96 @@ class MovementMixin:
         self.no_click_since = None
         self._debug(f"move toward {label}: waypoint ({waypoint[0]:.0f}, {waypoint[1]:.0f}) click ground "
                     f"({tx:.0f}, {ty:.0f}) pixel ({pixel[0]:.0f}, {pixel[1]:.0f})")
-        self.input.click(pixel[0], pixel[1], "left")
-        self.last_move = now
+        if not self._click_ground(pixel):
+            # A ship is really there: past it, a little to either side.
+            for angle in (-SIDESTEP_DEG, SIDESTEP_DEG):
+                c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+                side = (world.x + (tx - world.x) * c - (ty - world.y) * s,
+                        world.y + (tx - world.x) * s + (ty - world.y) * c)
+                if nav is not None and not nav.order_free(start, side):
+                    continue
+                spot = self._project_on(camera, *side, self._click_height(nav, *side, world))
+                if spot is not None and self._click_ground(spot):
+                    break
+            else:
+                self._debug("move click held back: ships under the pointer all around")
+        self.last_move = time.monotonic()
+        return True
+
+    def _move_points(self, nav, path, first_hop):
+        """Where a move click may go, best first, as (line, distance along it): along the route, then straight at its next
+        point. Only points the game really flies to (NavMap.order_free): a click past a wall edge close by is an order
+        to stay put. With no such point ahead (the ship stands at a wall) the way around its edge is searched on the
+        game's own map, and the farthest point of it that can be ordered is taken."""
+        start, waypoint = path[0], path[1]
+        distance = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+        hops = (first_hop, first_hop / 2, first_hop / 4, self.config.move_hop / 4)
+        points = [(path, min(distance, h)) for h in hops]
+        if len(path) > 2:
+            points += [([start, waypoint], min(math.dist(start, waypoint), h)) for h in hops]
+        if nav is None:
+            return points
+        # Cutting a corner must not cross the walls' margin either (the route keeps it).
+        free = [(line, hop) for line, hop in points if nav.order_free(start, _point_along(line, hop))
+                and (line is not path or len(path) == 2 or nav.line_clear(start, _point_along(line, hop)))]
+        if free:
+            return free
+        for goal in [_point_along(path, min(distance, hop)) for hop in hops] + list(path[1:4]):
+            around = nav.way_round(start, goal)
+            spot = next((p for p in reversed(around) if nav.order_free(start, p)), None)
+            if spot is not None and math.dist(start, spot) > nav.fine_world:
+                return [([start, spot], math.dist(start, spot))]
+        return points
+
+    def _click_ground(self, pixel):
+        """Left click on the ground, only once the game has no unit under the pointer (game/pointer.py): it remembers
+        one for 430 ms after the pointer left it, and the click then means "follow it". A move click came 175 ms after
+        the select click before it: 38% of all move clicks since 2026-12-01 (49% while fleeing) went out like that, at
+        half the flying speed and 2-5 times the standing still. The game looks once a frame, so two empty reads are
+        needed, and afterwards its click mode tells how it took the click: a turret in the background was followed into
+        a wall for a minute (22:56). False if a unit stays under the pointer or was clicked."""
+        self.input.hover(*pixel)
+        arrived = time.monotonic()
+        empty = 0
+        while True:
+            time.sleep(POINTER_STEP_S)
+            unit = pointer.unit_under(self.jvm)
+            waited = time.monotonic() - arrived
+            if unit is None and "pointer" not in self.warned:
+                self.warned.add("pointer")
+                self._debug("the unit under the pointer cannot be read; move clicks wait out the game's 430 ms instead")
+            empty = empty + 1 if unit == 0 else 0
+            if empty >= 2 or (unit is None and time.monotonic() - self.pointer_on_unit > pointer.REMEMBER_S + 0.1):
+                self.input.click(*pixel, "left")
+                time.sleep(POINTER_STEP_S)
+                if pointer.click_mode(self.jvm) != "FOLLOW":
+                    return True
+                self._debug(f"the move click at ({pixel[0]:.0f}, {pixel[1]:.0f}) was taken as a click on a unit")
+                return False
+            if unit and waited > pointer.REMEMBER_S + 0.15:
+                return False
+
+    def _click_unit(self, pixel, button, unit_id):
+        """Click a unit in the 3D view once the game has it under the pointer. A right click that misses flies the ship
+        there: then no click is sent (False). A neighbour in front of it is taken too (_fight shoots it if it is an
+        enemy), but not one only remembered from before. The pointer leaves the unit again for the next move click."""
+        self.input.hover(*pixel)
+        arrived = time.monotonic()
+        while button == "right":
+            time.sleep(POINTER_STEP_S)
+            unit = pointer.unit_under(self.jvm)
+            waited = time.monotonic() - arrived
+            if unit is None or (unit and (pointer.unit_id(self.jvm, unit) == unit_id
+                                          or waited > pointer.REMEMBER_S + 0.1)):
+                break
+            if unit == 0 and waited > POINTER_HIT_S:
+                self._debug("select click held back: the game has no unit under the pointer there")
+                return False
+        self.input.click(*pixel, button)
+        self.pointer_on_unit = time.monotonic()
+        if button == "right":
+            time.sleep(POINTER_STEP_S)
+            self._move_cursor_away()
         return True
 
     def _select(self, world, unit, button="left", move_if_hidden=True, face=True):
@@ -407,15 +498,16 @@ class MovementMixin:
         if pixel is not None:
             self._debug(f"select ({button}) {label} at distance {unit.distance:.0f} via 3D pixel "
                         f"({pixel[0]:.0f}, {pixel[1]:.0f})")
-            self.input.click(pixel[0], pixel[1], button)
-            return True
+            return self._click_unit(pixel, button, getattr(unit, "unit_id", None))
         # Not on screen: look at it first (the bot used to fly closer until it happened to come into view).
         if face and unit.distance < CAMERA_FACE_RANGE and self._face(world, unit.x, unit.y, f"looking at {label}"):
             return False
-        if unit.marker and unit.distance < 4600:
-            mx, my = self._minimap_pixel(world, unit)
+        spot = self._minimap_pixel(world, unit) if unit.marker and unit.distance < 4600 else None
+        if spot is not None:
+            mx, my = spot
             self._debug(f"select ({button}) {label} at distance {unit.distance:.0f} via minimap ({mx:.0f}, {my:.0f})")
             self.input.click(mx, my, button)
+            self.pointer_on_unit = time.monotonic()
             return True
         if move_if_hidden:
             self._move_toward(world, unit.x, unit.y, "target")

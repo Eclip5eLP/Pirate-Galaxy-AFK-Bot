@@ -70,6 +70,12 @@ def display_name(internal):
     return _LANG.get(f"{key}.name") or _LANG.get(key) or internal.lstrip("$")
 
 
+def text(key):
+    """A text of the game's language file by its key ("status.restore.failed"), "" when unknown."""
+    display_name("")  # loads the language file
+    return _LANG.get(key.lower(), "")
+
+
 def enemy_names():
     """All enemy display names from the language file ("Mantis Harvester", "Imperial Harvester", ...)."""
     display_name("")  # loads the language file

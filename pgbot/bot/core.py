@@ -18,6 +18,7 @@ import traceback
 from ..game import assets, location
 from ..game.blueprints import BlueprintBook
 from ..game.state import GameReader
+from ..game.ui import Ui
 from ..data import myzen
 from ..gui.monitor import LogEvent
 from ..input import awake, window
@@ -29,7 +30,7 @@ from .chatsend import ChatSender
 from .config import Config
 from .orbs import OrbMemory
 from .squadtrack import SquadTracks
-from .gamestart import GameStarter, StartFailed
+from .gamestart import GameStarter, StartFailed, login_screen
 from .constants import *  # noqa: F401,F403
 from .util import _load_state, _save_state, GameCrashed, GameRestart, StopBot
 from .camera import CameraMixin
@@ -44,12 +45,13 @@ from .farm import FarmMixin
 from .fight import FightMixin
 from .loot import LootMixin
 from .drones import DronesMixin
+from .stash import StashMixin, StashSearch
 from .travel import TravelMixin
 
 
 class Bot(
     CameraMixin, ActionsMixin, MovementMixin, ModesMixin, BPCompletionMixin, DangerMixin, LearningMixin,
-    EvasionMixin, FarmMixin, FightMixin, LootMixin, DronesMixin, TravelMixin,
+    EvasionMixin, FarmMixin, FightMixin, LootMixin, DronesMixin, StashMixin, TravelMixin,
 ):
     def __init__(self, config=None):
         self.config = config or Config.load()
@@ -84,6 +86,7 @@ class Bot(
         self.repair_cast = None  # (hotkey, time pressed) until the repair shows as used or REPAIR_CAST_S pass
         self.repair_tries = []  # times of repair presses that have not shown as used yet
         self.select_times = {}  # unit id -> time of the last select click
+        self.pointer_on_unit = -math.inf  # last click on a unit (game/pointer.py)
         self.weapon_range = 3000.0  # blaster range, updated every farm tick
         self.trap = None  # Magnet Trap item, if the ship has one
         self.skill_pending = {}  # hotkey -> time of a press not yet seen to take
@@ -112,6 +115,7 @@ class Bot(
         self.defensive = []  # defensive buffs of the ship this tick (protector, shield, ...)
         self.offensive_ok = True  # energy allows offensive skills this tick
         self.repair_wanted = False  # this tick: repair is due, other skills wait
+        self.energy_now = None      # energy at the last read (_read)
         self.fire_spot = None  # (target id, spot, target position when chosen)
         self.refill_mode = False  # refilling energy this tick
         self.blueprints = None  # BlueprintBook: completed blueprints (read from memory in the background)
@@ -208,7 +212,6 @@ class Bot(
         self.collect_tick = None    # (drop key, time) of the last _collect call: timers restart after a gap
         self.collect_active = None  # (drop key, since): the collector beam is pulling this drop in
         self.pickup_fails = {}      # drop key -> times given up (each retry waits longer)
-        self.starmap_seen = 0
         self._reset_run_state()
 
     # Controls (called from the GUI thread) ------------------------------------------------------------------
@@ -218,6 +221,7 @@ class Bot(
             return
         self._stop.clear()
         self.paused = False
+        self.user_paused = False  # a pause from an earlier run is not this run's user pause (_check_while_paused)
         self.stop_in_orbit = False
         self.reland = False
         self.energy_trip = None
@@ -244,12 +248,20 @@ class Bot(
             return
         self.stop_in_orbit = on
         self._log("info", "Stopping in orbit: finishing up, then taking off" if on else "Stop in orbit cancelled")
+        if on and self.paused:
+            # A paused bot never took off: Stop in orbit sat behind the pause on Earth (2026-11-23 16:04).
+            self.toggle_pause()
 
     def toggle_pause(self):
         if self.running:
             self.paused = not self.paused
             self.user_paused = self.paused
             self.status = "Paused" if self.paused else "Resuming"
+            if not self.paused:
+                # The no-progress clock starts again on resume: it kept running through the pause, so a resume after
+                # "no progress for 271 s" paused again at once with 550 s (Earth, 2026-11-23 16:03).
+                self.progress_mark = None
+                self.progress_time = time.monotonic()
 
     def drain_events(self):
         events = []
@@ -326,6 +338,9 @@ class Bot(
                                  "the display turns off")
         try:
             while not self._stop.is_set():
+                # Starting the game is not a loop tick: the watchdog called a planned restart "stuck" while the login
+                # waited (2026-12-04 15:19, 12-05 04:24). The loop's first tick sets it again.
+                self.tick_at = None
                 pid = self._game_or_start()
                 if pid is None:
                     return
@@ -335,10 +350,15 @@ class Bot(
                 except (MemoryReadError, OSError) as error:
                     if pid in location.game_pids():  # gone: "The game closed; starting it again" below says it
                         self._log("error", f"Lost the game: {error}")
+                    if not getattr(self, "user_paused", False):
+                        self.paused = False  # a pause the bot made itself ends with the game (2026-11-27 13:53)
                 except GameRestart as reason:
-                    # Planned (memory growth, see GAME_RESTART_AFTER_H): in orbit, out of combat. Not counted as a
-                    # crash restart.
+                    # Planned (memory growth, see GAME_RESTART_AFTER_H): in orbit, out of combat; also while paused by
+                    # the bot itself, and after a rescue that did not react (dead, so never in combat). Not counted as
+                    # a crash restart.
                     self._log("info", f"Restarting the game ({reason})")
+                    if not getattr(self, "user_paused", False):
+                        self.paused = False
                     window.end_process(pid)
                     if not self._wait_game_gone(60):
                         self._log("error", "The game did not close for the planned restart; not starting a second one")
@@ -404,6 +424,7 @@ class Bot(
         with Process(self.pid) as process:
             self.jvm = JVM(process)
             self.reader = GameReader(self.jvm)
+            self.ui = Ui(self.jvm)
             self.input = BackgroundInput(self.pid)
             self.desktops = VirtualDesktops()
             self.orbs = OrbMemory()
@@ -431,15 +452,19 @@ class Bot(
         except Exception:
             return False
         try:
-            world = GameReader(JVM(process)).read()
+            jvm = JVM(process)
+            world = GameReader(jvm).read()
+            # Also the login windows: after a logout the old session stays in memory (gamestart.login_screen).
+            screen = login_screen(Ui(jvm)) if world is not None else None
         except Exception:
-            world = None
+            world, screen = None, None
         finally:
             try:
                 process.close()
             except Exception:
                 pass
-        return world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and             bool(world.hitpoints or world.dead)
+        return world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and \
+            bool(world.hitpoints or world.dead) and screen is None
 
     def _game_or_start(self):
         """The running game's process id; else the game is started and logged in (setting), else None."""
@@ -562,7 +587,7 @@ class Bot(
             return
         self.home_planet = world.current_planet
         place = (self._location(world) or "").lower()
-        if world.zone != "planet" and (self._is_starbase(world) or "gate" in place or "gate" in
+        if world.zone != "planet" and (world.moved_to or self._is_starbase(world) or "gate" in place or "gate" in
                                        (world.current_planet or "").lower()):
             # After a rescue the current "planet" is the starbase (DraconisStarbase = Woe Fields), which is no travel
             # destination: the bot paused with "Woe Fields not found in the destination list" (2026-11-12). Go back
@@ -574,6 +599,8 @@ class Bot(
         farm = myzen.planet_info(self.config.farm_planet.strip()) if self.config.farm_planet.strip() else None
         self.start_destination = farm["label"] if farm and self.config.mode not in ("seek_blueprint", "fly", "bp_completion") \
             else None
+        if self.config.mode == "stash":
+            self.start_destination = self._stash_planet()
         if self.config.mode == "fly":
             fly = myzen.planet_info(self.config.fly_planet.strip())
             self.start_destination = fly["label"] if fly else None
@@ -683,12 +710,24 @@ class Bot(
         self.route_cells_planet = None
         self.route_cells = set()
         self.dead_since = None
+        self.died_at = -math.inf    # last tick seen dead
         self.started = time.monotonic()
         self.active_mode = None
         # Display name of a planet to travel to (Seek Blueprint, Farm planet). Started off a planet with a farm planet
         # set: go there directly (it landed on the last planet first).
         self.destination = self.start_destination
         self.seek = None         # {"names": [...], "levels": (low, high) or None}
+        # Stash Finder (stash.py)
+        self.stash_search = StashSearch()
+        self.stash_watcher = None   # new messages of the game's message log
+        self.stash_position = None  # (x, y) at the last tick on the planet
+        self.stash_heard = -math.inf  # last report of the drone
+        self.stash_done = set()     # unit ids of the stashes destroyed this run
+        self.stash_run_to = None    # spot to outrun enemies to while no scan names a place
+        self.stash_site = None      # (x, y, time) of the last stash destroyed: its loot lies there
+        self.stash_died = 0         # deaths this run
+        self.stash_lost = 0         # times no place of the current stash was reachable
+        self.locator_restarts = 0
         self.progress_mark = None
         self.progress_time = time.monotonic()
 
@@ -720,12 +759,58 @@ class Bot(
             text = " ".join(c.title for c in dialog.children if c.title)  # split() below folds line breaks
             raise GameCrashed(f"{dialog.title}: {' '.join(text.split())[:160]}")
 
+    def _check_logged_out(self):
+        """Every LOGOUT_CHECK_S, running or paused: a login screen on the game means it was logged out (most likely a
+        login elsewhere, e.g. the user's, 2026-12-01). The bot stops and does not log in again, which would throw
+        that other login out. True when it stopped."""
+        now = time.monotonic()
+        if now - getattr(self, "logout_checked", 0.0) < LOGOUT_CHECK_S:
+            return False
+        self.logout_checked = now
+        try:
+            screen = login_screen(self.ui)
+        except Exception as error:
+            self._debug(f"login screen check failed: {error}")
+            return False
+        if not screen:
+            return False
+        self._snapshot("logged-out")
+        self._log("error", f"The game was logged out (it shows {screen}; a login elsewhere?). Stopped without logging "
+                           f"in again; press Start to log in")
+        self.stop()
+        return True
+
+    def _check_while_paused(self):
+        """A pause the bot made itself keeps the game looked after (2026-11-27: paused at 11:18 after a failed rescue,
+        the planned restart never came and the game crashed at 13:53; the paused bot did not notice and sat ~2.5 h
+        without a game). Every CRASH_CHECK_S: a closed game ends the run (_run starts it again), and a game up past
+        GAME_RESTART_LATEST_H is restarted when not in combat. A pause by the user is left alone."""
+        if getattr(self, "user_paused", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "paused_checked", 0.0) < CRASH_CHECK_S:
+            return
+        self.paused_checked = now
+        if self.pid not in location.game_pids():
+            raise MemoryReadError("the game closed while the bot was paused")
+        if self._game_restart_due(latest=True):
+            try:
+                world = self._read()
+            except Exception:
+                world = None
+            if world is not None and world.in_battle is not True:
+                hours = (now - self.game_since) / 3600
+                raise GameRestart(f"game up {int(hours)} h {int(hours * 60) % 60:02d} min; restarting while paused")
+
     def _loop(self):
         self.crash_checked = 0.0
         while not self._stop.is_set():
             self._check_crash()
+            if self._check_logged_out():
+                break
             if self.paused:
                 self.status = "Paused"
+                self._check_while_paused()
                 self._stop.wait(0.3)
                 continue
             started = time.monotonic()
@@ -737,7 +822,10 @@ class Bot(
             try:
                 world = self._read()
                 if world is not None:
-                    self._step(world)
+                    if getattr(self, "fire_attackers", 0) and getattr(self, "profile_dumps", 0) < PROFILE_DUMPS:
+                        self._profiled_step(world)
+                    else:
+                        self._step(world)
             except StopBot as reason:
                 if not self._stop.is_set() and str(reason) != "paused by user":
                     self._log("error", f"Paused: {reason}")
@@ -771,13 +859,67 @@ class Bot(
             self.tick_at = time.monotonic()
             self._stop.wait(max(0.0, self.config.tick_s - (time.monotonic() - started)))
 
+    def _profiled_step(self, world):
+        """A fight tick under cProfile (2026-11-23: fight ticks took 1.5 s on average instead of 0.2 s, so the blaster
+        fired 1-2 of ~9 possible shots per 15 s). Every PROFILE_TICKS fight ticks the top functions go to
+        logs/profile-*.txt; PROFILE_DUMPS files per run, then no more profiling."""
+        import cProfile
+        import io
+        import pstats
+        profile = cProfile.Profile()
+        started = time.monotonic()
+        profile.enable()
+        try:
+            self._step(world)
+        finally:
+            profile.disable()
+            self.profile_ticks = getattr(self, "profile_ticks", 0) + 1
+            self.profile_time = getattr(self, "profile_time", 0.0) + time.monotonic() - started
+            if getattr(self, "profile_stats", None) is None:
+                self.profile_stats = pstats.Stats(profile)
+            else:
+                self.profile_stats.add(profile)
+            if self.profile_ticks >= PROFILE_TICKS:
+                out = io.StringIO()
+                stats = self.profile_stats
+                stats.stream = out
+                stats.sort_stats("cumulative").print_stats(45)
+                stats.sort_stats("tottime").print_stats(25)
+                try:
+                    LOG_DIR.mkdir(exist_ok=True)
+                    path = LOG_DIR / f"profile-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+                    path.write_text(f"{self.profile_ticks} fight ticks, {self.profile_time:.1f} s "
+                                    f"({self.profile_time / self.profile_ticks * 1000:.0f} ms each)\n"
+                                    + out.getvalue(), encoding="utf-8")
+                    self._debug(f"profile of {self.profile_ticks} fight ticks written to {path.name}")
+                except OSError:
+                    pass
+                self.profile_dumps = getattr(self, "profile_dumps", 0) + 1
+                self.profile_stats, self.profile_ticks, self.profile_time = None, 0, 0.0
+
     # Reading ------------------------------------------------------------------------------------------------
 
     def _read(self):
         try:
-            return self.reader.read()
+            world = self.reader.read()
         except SnapshotFailed:
             return None
+        if world is not None:
+            self.energy_now = world.energy  # _skill: no press the client would refuse for energy
+        self._record(world)
+        return world
+
+    def _record(self, world):
+        """Background data recorder (game/records.py): never lets the bot fail."""
+        try:
+            if getattr(self, "records", None) is None:
+                from ..pgrecord.records import GameRecords
+                self.records = GameRecords()
+            self.records.see(world)
+        except Exception as error:
+            if not getattr(self, "records_failed", False):
+                self.records_failed = True
+                self._debug(f"recorder: {type(error).__name__}: {error}")
 
     def _wait(self, condition, timeout, what):
         deadline = time.monotonic() + timeout
@@ -831,11 +973,16 @@ class Bot(
             self.pitch_home = None  # the new zone's camera angle is taken on the first tilt
         settled = time.monotonic() - self.zone_since >= self.config.settle_s
         self._check_progress(world)
+        if self.config.mode == "stash" and settled and not world.dead:
+            self._stash_tick(world)
 
-        if world.dead:
+        if world.dead and world.zone == "planet":
+            # Only on a planet: a zone load still reads the old ship as "down" (see _rescue).
             self.status = "Dead - rescuing"
-            if self.dead_since is None:
+            if self.dead_since is None and time.monotonic() - self.died_at > DEATH_GAP_S:
                 self._learn(lambda learner: learner.died())
+                self._stash_died()
+            self.died_at = time.monotonic()  # still reads dead for a moment after the rescue: one death, not two
             self._rescue(world)
         elif world.zone == "loading" or world.zone == "unknown":
             self.status = "Loading"
@@ -895,8 +1042,12 @@ class Bot(
             except StopBot as error:
                 if self.energy_trip is None or ENERGY_PLANET.lower() not in self._home_name().lower():
                     raise
-                # Terasa (or Antares) not unlocked for this pilot, or the way there failed: no fallback.
-                _save_state({"energy_planet_unreachable": True})
+                # Terasa (or Antares) not unlocked for this pilot: no fallback from now on. Only when it is missing
+                # from the lists; any other failure on the way (2026-12-14 20:36: an energy offer popup over the
+                # STARGATE tab) stops this trip only.
+                if any(text in str(error) for text in ("is not in the star gate list", "not found in the destination",
+                                                       "no star gate of")):
+                    _save_state({"energy_planet_unreachable": True})
                 self.energy_trip = None
                 self._log("warning", f"{ENERGY_PLANET} cannot be reached ({error}); stopping in orbit")
                 self.status = "Stopped in orbit"
@@ -919,6 +1070,8 @@ class Bot(
                 self.leaving = "Going to orbit to land again (no energy close by)"
             elif self.config.mode == "fly":
                 self.leaving = f"Taking off for {self._home_name()}"
+            elif self._refill_here_first(world):
+                self.leaving = None
             elif self.bp_hangar_wanted or self._ship_wanted(world):
                 self.bp_hangar_wanted = True
                 self.leaving = "Going to the hangar" + (" to switch ships" if self._ship_wanted(world) else
@@ -953,10 +1106,9 @@ class Bot(
         entry["state"] = "typing"
         try:
             from ..game import chat
-            watcher = getattr(self, "chat_watcher", None)  # set by the GUI: it finds the live chat object
-            address = getattr(watcher, "chat_address", None)
-            ChatSender(self.input, lambda: chat.bar_state(self.jvm, address), self._debug).send(entry["channel"],
-                                                                                                   entry["text"])
+            # The chat bar is looked up fresh on every read (chat.live_chat), not at an address found earlier.
+            ChatSender(self.input, self.ui, lambda: chat.bar_state(self.jvm), self._debug).send(
+                entry["channel"], entry["text"])
             entry.update(state="typed", typed_at=time.time())
         except Exception as error:
             entry.update(state="failed", detail=str(error)[:200])

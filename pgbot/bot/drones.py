@@ -4,18 +4,18 @@ A mixin of Bot (core.py): its methods use the bot's state and each other's metho
 import math
 import time
 
-import cv2
-
 from ..game import assets
-from ..input import window
-from ..input.capture import capture
 from .constants import *  # noqa: F401,F403
 
 
 class DronesMixin:
-    @staticmethod
-    def _drone_role(drone):
-        """energy (energy collection / cap), cryonite, blueprint, combat (stats), or None."""
+    def _drone_role(self, drone):
+        """locator (Stash Finder), energy (energy collection / cap), cryonite, blueprint, combat (stats), or None for a
+        drone the bot leaves alone."""
+        if drone.desc == LOCATOR_DRONE:
+            return "locator" if self.config.mode == "stash" else None
+        if not self.config.use_drones:
+            return None
         boosts = drone.boosts
         if "energyboost" in boosts or "energycapboost" in boosts:
             return "energy"
@@ -29,6 +29,8 @@ class DronesMixin:
 
     def _drone_needed(self, world, role, hull):
         """Is this kind of drone's effect needed right now?"""
+        if role == "locator":
+            return self.energy_trip is None  # every scan counts; not while away to refill
         attackers = sum(1 for u in world.units if self._attacking(world, u))
         if role == "energy":
             # While collecting energy at a field, or picking up a completed blueprint / energy (user). Energy above
@@ -46,9 +48,9 @@ class DronesMixin:
 
     def _manage_drones(self, world, hull):
         """Each drone on only while its effect is needed (plus DRONE_HOLD_S), checked by the drone's state in
-        memory; recharge only when safe. Every click is preceded by a screenshot check of the HUD drone panel (open,
-        and where its icons are) and of stray Drone Setup windows; when something does not look as expected, drones
-        pause for a while (DRONE_BACKOFF_S, growing) instead of clicking blindly."""
+        memory; recharge only when safe. Every click is preceded by a memory check of the HUD drone panel (open, and
+        where its slots are) and of stray Drone Setup windows; when something is not as expected, drones pause for a
+        while (DRONE_BACKOFF_S, growing) instead of clicking blindly."""
         now = time.monotonic()
         if now < self.drones_paused_until:
             return
@@ -61,7 +63,8 @@ class DronesMixin:
             role = self._drone_role(drone)
             if role is None:
                 continue
-            if drone.desc and self._learn(lambda l: l.drone_ok(drone.desc), area="drones", entry=drone.desc) is False:
+            if role != "locator" and drone.desc and self._learn(lambda l: l.drone_ok(drone.desc), area="drones",
+                                                                entry=drone.desc) is False:
                 self._learn_note(f"drone-{drone.desc}", f"learning: {assets.display_name(drone.desc)} has not been "
                                                         f"worth its recharge; not turning it on", every=600)
                 if drone.active and now - self.drone_toggled_at.get(drone.index, -math.inf) >= DRONE_MIN_TOGGLE_S:
@@ -104,71 +107,36 @@ class DronesMixin:
         self.drone_toggle_want.clear()
         self.drone_toggle_fails = 0
 
-    def _screen(self):
-        try:
-            game = window.game_window(self.pid)
-            return capture(game.hwnd) if game else None
-        except Exception as error:
-            self._debug(f"screenshot failed: {error}")
-            return None
-
-    def _drone_panel(self, image):
-        """Find the HUD drone panel's arrow button (same picture open or closed; it sits next to the skill bar when
-        the panel is closed, past the drone icons when open). Returns (open, arrow_x, arrow_y, columns) in game
-        pixels, or None if the arrow is not found."""
-        reference = cv2.imread(str(UI_DIR / "drone_panel_open.png"))
-        if image is None or reference is None:
-            return None
-        h, w = image.shape[:2]
-        x0, y0 = w // 2, h - 130
-        area = image[y0:, x0:x0 + 450]
-        result = cv2.matchTemplate(area, reference, cv2.TM_CCOEFF_NORMED)
-        _, score, _, (lx, ly) = cv2.minMaxLoc(result)
-        if score < UI_MATCH_MIN:
-            return None
-        offset = lx - DRONE_ARROW_CLOSED_DX  # 0 when closed; columns x 26 + 5 when open
-        is_open = offset > DRONE_HUD_STEP // 2
-        columns = max(1, round((offset - 5) / DRONE_HUD_STEP)) if is_open else 0
-        return is_open, x0 + lx + reference.shape[1] // 2, y0 + ly + reference.shape[0] // 2, columns
-
-    def _drone_slot_point(self, panel, index):
-        """Centre of a drone's HUD icon, from the open panel's arrow: `columns` icons per row, 26 px apart, ending
-        just left of the arrow (3440 x 1440: arrow centre (1951, 1391), slot 0 at (1900, 1368))."""
-        _, ax, ay, columns = panel
-        left = ax - DRONE_HUD_STEP * columns + 1
-        return left + (index % columns) * DRONE_HUD_STEP, ay - 23 + (index // columns) * DRONE_HUD_STEP
-
     def _drone_ui_ready(self):
-        """Screenshot checks before any drone click: no Drone Setup window open (a stray one is closed, checked),
-        and the HUD panel found and open (opened once if closed, checked). Returns the panel or None."""
-        image = self._screen()
-        if image is not None and self._ui_shows("drone_setup_title"):
-            self._debug("drone setup window open; closing it")
-            self._click(DRONE_WINDOW_CLOSE)
-            time.sleep(0.5)
-            if self._ui_shows("drone_setup_title"):
-                self._pause_drones("a Drone Setup window is open and did not close")
-                return None
-            image = self._screen()
-        panel = self._drone_panel(image)
-        if panel is None:
-            # A tooltip from the last hover can cover the arrow (17:31:27): move the cursor away and look again.
-            self._move_cursor_away()
-            time.sleep(0.5)
-            panel = self._drone_panel(self._screen())
-        if panel is None:
+        """Before any drone click, all read from memory: no Drone Setup window left open (closed by its own close
+        button) and the HUD drone panel open (its arrow PanelButtonRight toggles it). True when ready."""
+        window = self.ui.find("DroneWindow")
+        if window is not None and not self._close_window(window):
+            self._pause_drones("a Drone Setup window is open and did not close")
+            return False
+        if self._drone_panel_open():
+            return True
+        arrow = self.ui.find("PanelButtonRight")
+        if arrow is None:
             self._pause_drones("the drone panel was not found on the HUD")
-            return None
-        if not panel[0]:
-            self._debug("drone panel closed; opening it")
-            self.input.click(panel[1], panel[2], "left")
-            time.sleep(0.5)
-            panel = self._drone_panel(self._screen())
-            if panel is None or not panel[0]:
-                self._pause_drones("the drone panel did not open")
-                return None
-            time.sleep(0.7)  # a click 0.5 s after opening did not register (2026-11-12 16:21:25)
-        return panel
+            return False
+        self._debug("drone panel closed; opening it")
+        self._click_widget(arrow)
+        if not self._ui_wait(self._drone_panel_open, 1.5):
+            self._pause_drones("the drone panel did not open")
+            return False
+        return True
+
+    def _drone_slot(self, index):
+        """The HUD button of drone slot `index` ("gamepanel_dronelist_item_<n>HudDroneItemButton": n is the slot's
+        place in the client's sorted slot list, class_921), or None."""
+        return self.ui.find(f"gamepanel_dronelist_item_{index}HudDroneItemButton")
+
+    def _drone_panel_open(self):
+        """The HUD drone panel is open: its slots sit right of the middle panel, closed they slide under it
+        (HudDroneInjectPanel x 807 open, 750 closed, BottomRightPanel at 804; 2026-12-14)."""
+        inject, right = self.ui.find("HudDroneInjectPanel"), self.ui.find("BottomRightPanel")
+        return inject is not None and right is not None and inject.x >= right.x
 
     def _toggle_drone(self, world, drone, want):
         now = time.monotonic()
@@ -178,10 +146,13 @@ class DronesMixin:
             if self.drone_toggle_fails >= 3:
                 self._pause_drones("clicks on the drone icons had no effect")
                 return
-        panel = self._drone_ui_ready()
-        if panel is None:
+        if not self._drone_ui_ready():
             return
-        x, y = self._drone_slot_point(panel, drone.index)
+        slot = self._drone_slot(drone.index)
+        if slot is None:
+            self._pause_drones(f"drone slot {drone.index} is not on the HUD")
+            return
+        x, y = slot.centre
         self._debug(f"drone {drone.index} ({drone.desc}) {'on' if want else 'off'}, charge {drone.charge:.0%}")
         # Hover first, then click, then check in memory and retry once at once: two of five plain right-clicks did
         # not register (2026-11-12 Terasa).
@@ -212,9 +183,11 @@ class DronesMixin:
 
     def _recharge_drones(self, world):
         """Recharge one drone below "Recharge drones below charge" when energy stays above "Recharge drones only
-        above energy" afterwards (user: never when low on energy). A short checked sequence: Drone Setup window
-        (left-click the icon, title checked), the drone's row, Charge (button checked, charge confirmed in memory),
-        close (checked). Aborted, with the window closed, as soon as anything attacks."""
+        above energy" afterwards (user: never when low on energy). A short sequence, every step found in memory
+        (game/ui.py): the slot's HUD button (left click) opens the Drone Setup window (DroneWindow), the drone's row
+        by its name ("dronelist_item_<n>ItemName" -> "...ItemButtonMain"), Charge (moreinfo_DroneLoadButton; the
+        charge is confirmed in memory), then the window's close button. Aborted, with the window closed, as soon as
+        anything attacks."""
         cfg = self.config
         now = time.monotonic()
         cap = world.energy_cap or 1
@@ -227,8 +200,7 @@ class DronesMixin:
             return
         drone = min(due, key=lambda d: d.charge)
         self.drone_recharge_at[drone.index] = now
-        panel = self._drone_ui_ready()
-        if panel is None:
+        if not self._drone_ui_ready():
             return
         name = assets.display_name(drone.desc)
         cost = drone.recharge_cost(world.rank_raw)
@@ -237,25 +209,37 @@ class DronesMixin:
             w = self._read()
             return w is not None and self._recharge_safe(w)
 
+        def row(window):
+            for label in self.ui.find_end("ItemName", window):
+                if label.name.startswith("dronelist_item_") and label.caption == name:
+                    return self.ui.sibling(label, "ItemName", "ItemButtonMain")
+            return None
+
+        slot = self._drone_slot(drone.index)
+        if slot is None:
+            self._pause_drones(f"drone slot {drone.index} is not on the HUD")
+            return
         opened = False
         try:
-            x, y = self._drone_slot_point(panel, drone.index)
-            self.input.click(x, y, "left")
+            self._click_widget(slot)
             opened = True
-            time.sleep(0.7)
-            if not self._ui_shows("drone_setup_title"):
+            window = self._ui_wait(lambda: self.ui.find("DroneWindow"))
+            if window is None:
                 self._pause_drones("the Drone Setup window did not open")
                 return
-            rx, ry = self._point(DRONE_WINDOW_ROW)
-            self.input.click(rx, ry + drone.index * DRONE_WINDOW_ROW_STEP, "left")
-            time.sleep(0.4)
+            button = self._ui_wait(lambda: row(window))
+            if button is None:
+                self._pause_drones(f"{name} is not in the Drone Setup list")
+                return
+            self._click_widget(button)
             if not safe():
                 self._debug("drone recharge aborted: enemies near")
                 return
-            if not self._ui_shows("drone_charge_button"):
+            charge = self._ui_wait(lambda: self.ui.find("moreinfo_DroneLoadButton"))
+            if charge is None:
                 self._pause_drones("no Charge button in the Drone Setup window")
                 return
-            self._click(DRONE_CHARGE_BUTTON)
+            self._click_widget(charge)
             after = self._wait(lambda w: any(d.index == drone.index and d.charge > drone.charge + 0.01
                                              for d in w.drones), 3, "drone recharge")
             if after is None:
@@ -265,9 +249,7 @@ class DronesMixin:
                 self._log("info", f"Recharged drone {name} ({drone.charge:.0%} -> 100%, {cost:,} energy)")
         finally:
             if opened:
-                time.sleep(0.2)
-                if self._ui_shows("drone_setup_title"):
-                    self._click(DRONE_WINDOW_CLOSE)
-                    time.sleep(0.4)
-                    if self._ui_shows("drone_setup_title"):
-                        self._pause_drones("the Drone Setup window did not close")
+                window = self.ui.find("DroneWindow")
+                if window is not None and not self._close_window(window):
+                    self._pause_drones("the Drone Setup window did not close")
+

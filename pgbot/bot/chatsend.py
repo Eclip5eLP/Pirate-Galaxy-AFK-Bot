@@ -12,69 +12,36 @@ first, presses Up / Down until selectedChat is the wanted entry (read after ever
 channel was found by the colour of the drop-down's rows: the drop-down is see-through, and over Mars' red sky no row
 matched ("Global is not in the channel list", 2026-11-21 00:36).
 
-Read from the screen is only whether the typed text reached the box: that text lives in the native MyGUI widget, not
-in Java memory. Typing first also proves the box has the focus before an arrow key is pressed (unfocused, arrows and
-letters would be the game's keys). The caller types only at a calm moment (not in a fight).
+The text box is the chat bar's "GGChatBarInput" widget, found in memory with its place on screen; its text (the native
+MyGUI widget's caption, game/ui.py) shows whether the typed text arrived. Typing first also proves the box has the
+focus before an arrow key is pressed (unfocused, arrows and letters would be the game's keys). The caller types only
+at a calm moment (not in a fight).
 """
 import time
 
-from ..input.capture import capture
-
-CHAT_BOX = ("centre", 80, "bottom", -101)
 CHANNELS = ("Global", "Alliance", "Clan")
 MAX_LEN = 200
-TEXT_SEEN_MIN = 8  # typed text counts as in the chat box with this many more text pixels than before (one letter ~12)
 KEY_WAIT_S = 0.3   # after an arrow key, before selectedChat is read again
 
 
 class ChatSender:
-    def __init__(self, input, bar, log=None):
-        """bar: callable -> (channels, selected index) read from memory (game.chat.bar_state): channels as
-        [{"row", "channel", "name"}] in the drop-down's order."""
+    def __init__(self, input, ui, bar, log=None):
+        """ui: the game's UI read from memory (game/ui.py); bar: callable -> (channels, selected index) read from
+        memory (game.chat.bar_state): channels as [{"row", "channel", "name"}] in the drop-down's order."""
         self.input = input
+        self.ui = ui
         self.bar = bar
         self.log = log or (lambda text: None)
 
-    def _point(self, spec):
-        self.input.refresh()
-        game = self.input.game
-        horizontal, dx, vertical, dy = spec
-        x = {"centre": game.width / 2, "right": game.width, "left": 0}[horizontal] + dx
-        y = {"bottom": game.height, "top": 0, "middle": game.height / 2}[vertical] + dy
-        return int(x), int(y)
+    def _box(self):
+        box = self.ui.find("GGChatBarInput")
+        if box is None:
+            raise RuntimeError("the chat bar's text box is not shown")
+        return box
 
-    def _click(self, spec):
-        x, y = self._point(spec)
-        self.input.hover(x, y)
-        time.sleep(0.2)
-        self.input.click(x, y, "left", hold_s=0.1)
-
-    def _screen(self):
-        self.input.refresh()
-        image = capture(self.input.game.hwnd)
-        if image is None:
-            raise RuntimeError("no screenshot of the game")
-        return image
-
-    @staticmethod
-    def _text_pixels(image):
-        """Pixels of typed (light blue) text in the chat box: 12 for the empty box, 48 with "abc" (server, 1280 x 720,
-        2026-11-20)."""
-        h, w = image.shape[:2]
-        area = image[h - 112:h - 92, w // 2 - 40:w // 2 + 300].astype(int)
-        b, g, r = area[..., 0], area[..., 1], area[..., 2]
-        return int(((b > 150) & (b > r + 50) & (g > 90)).sum())
-
-    def _save_shot(self, step):
-        """The screen at a step of a send, as logs/chat-<step>.png (the last send only)."""
-        try:
-            import cv2
-            import pathlib
-            folder = pathlib.Path(__file__).resolve().parent.parent.parent / "logs"
-            folder.mkdir(exist_ok=True)
-            cv2.imwrite(str(folder / f"chat-{step}.png"), self._screen())
-        except Exception as error:
-            self.log(f"chat: screenshot '{step}' failed ({error})")
+    def _typed(self):
+        """The text in the chat box (memory)."""
+        return self._box().caption
 
     def _target(self, channel):
         """Index of the channel in the drop-down (memory)."""
@@ -109,7 +76,10 @@ class ChatSender:
         if not (channel in CHANNELS or channel.startswith("Private: ")):
             raise RuntimeError(f"unknown channel {channel}")
         target, count = self._target(channel)
-        self._click(CHAT_BOX)
+        x, y = self._box().centre
+        self.input.hover(x, y)
+        time.sleep(0.2)
+        self.input.click(x, y, "left", hold_s=0.1)
         time.sleep(0.4)
         typed = False
         try:
@@ -119,15 +89,14 @@ class ChatSender:
             for attempt in range(2):
                 self.input.key("ENTER")
                 time.sleep(0.4)
-                before = self._text_pixels(self._screen())
                 self.input.type_text(text)
                 time.sleep(0.4)
-                if self._text_pixels(self._screen()) - before >= TEXT_SEEN_MIN:
+                if self._typed().endswith(text):
                     typed = True
                     break
-                self.log(f"chat: the text did not show in the chat box (try {attempt + 1})")
+                self.log(f"chat: the text did not show in the chat box (try {attempt + 1}; it holds "
+                         f"{self._typed()[:40]!r})")
             if not typed:
-                self._save_shot("missing")
                 raise RuntimeError("the text did not reach the chat box; nothing sent")
             if not self._switch(target, count):
                 shown = self.bar()[1]
@@ -136,11 +105,9 @@ class ChatSender:
                 typed = False
                 raise RuntimeError(f"could not switch the chat to {channel} (memory shows "
                                    f"{names[shown] if 0 <= shown < len(names) else shown}); nothing sent")
-            self._save_shot("typed")
             self.input.key("ENTER")
             typed = False
             time.sleep(0.3)
-            self._save_shot("entered")
         finally:
             if typed:
                 self._clear(text)  # an error between typing and Enter

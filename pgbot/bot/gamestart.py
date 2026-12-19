@@ -1,46 +1,54 @@
 """Start the game and log in (docs/ROADMAP.md 8), so the bot can run when the game is not open or has crashed.
 
-Steps, each checked on screen or in memory before the next:
+Steps, each checked in memory before the next (the login screens are game windows read by game/ui.py):
 1. Run Launcher.exe from the game folder (the official launcher; it updates files if needed, then starts the client).
 2. Put its windows on virtual desktop 2: moved there as they appear (Windows' internal desktop interface, the user's
    view never changes); if that interface does not work on this Windows build, the user's view is switched to
    desktop 2 for the start (Win+Ctrl+Right) and back once the game window is open. One desktop only: the game opens
    where the user is.
-3. Login screen: click Login (the game remembers the account: "Remember me"; nothing is typed, no password is
-   stored by the bot). The first menu (Login / Register / Exit) has a Login button too.
-4. Select Pilot: click the pilot in the row set in Settings (1 = top), after checking that row holds a pilot
-   (its green "Server Online" line), so "Create new pilot" is never clicked.
+3. Login screen: click Login (LoginWindow -> "login"; the game remembers the account: "Remember me"; nothing is
+   typed, no password is stored by the bot). A fresh game process shows the login form directly; every later login
+   of the same process (after being logged out, e.g. by a login elsewhere) shows the LOGIN / REGISTER / EXIT menu
+   first (client class_777: static flag field_2380; MainMenuWindow, LOGIN is "ContinueButton").
+4. Select Pilot: click the pilot in the row set in Settings (1 = top): PilotSelectionWindow's
+   "<prefix>PilotSelectionItemButton" rows in list order. "Create new pilot" is another layout
+   (PilotSelectionCreateNewButton), so it is never counted as a pilot row.
 5. Wait until memory shows the ship in the world.
 Clicks are posted to the game window (background input), like all of the bot's input.
 """
-import pathlib
 import subprocess
 import time
 
-import cv2
-import numpy as np
-
 from ..game import location
+from ..game.ui import Ui
 from ..input import vdesktop_move
 from ..input.background import BackgroundInput
-from ..input.capture import capture
-from ..input.window import game_window, windows_of
+from ..input.window import windows_of
+from ..mem.jvm import JVM
+from ..mem.process import Process
 
-UI_DIR = pathlib.Path(__file__).resolve().parent.parent / "input" / "ui"
-LOG_DIR = pathlib.Path(__file__).resolve().parent.parent.parent / "logs"
 TARGET_DESKTOP = 1           # desktop 2
 LAUNCH_TIMEOUT_S = 900       # the launcher may download an update first
 LOGIN_TIMEOUT_S = 180        # from the game window to the ship in the world
 CLICK_GAP_S = 4.0            # after a click, the screen gets this long to change before clicking again
 MAX_CLICKS = 6               # per screen
-LIST_STILL_DIFF = 2.0        # the pilot list counts as drawn when two captures differ by less than this (mean)
 PILOT_RANK_TOLERANCE = 5     # a logged-in rank this far from the last run's is another pilot
-TOP_ROW = (-45, 34)          # first pilot's name relative to the centre of the "Select Pilot" title
-ROW_STEP = 63                # pilot rows are this far apart
 
 
 class StartFailed(Exception):
     pass
+
+
+LOGIN_SCREENS = (("PilotSelectionWindow", "the pilot list"), ("LoginWindow", "the login form"),
+                 ("MainMenuWindow", "the first menu"))
+
+
+def login_screen(ui):
+    """Name of the login screen the game shows ("the first menu", "the login form", "the pilot list"), or None. The
+    session in memory alone cannot tell: after a logout (a login elsewhere) the old session stays with the ship in
+    orbit, and the bot took over a game showing the LOGIN menu and pressed F6 into it (server 2026-12-01 23:41)."""
+    shown = {w.name for w in ui.roots() if w.shown}  # top-level widgets of their layouts
+    return next((label for name, label in LOGIN_SCREENS if name in shown), None)
 
 
 class GameStarter:
@@ -49,8 +57,7 @@ class GameStarter:
         pilot_row: which pilot of the Select Pilot list to log in with (1 = top)."""
         self.log, self.debug, self.stop, self.read_world = log, debug, stop_event, read_world
         self.pilot_row = max(1, int(pilot_row))
-        self.templates = {name: cv2.imread(str(UI_DIR / f"{name}.png"))
-                          for name in ("login_button", "select_pilot_title")}
+        self.uis = {}  # pid -> (Process, Ui)
 
     # Desktop handling ------------------------------------------------------------------------------------------
 
@@ -85,14 +92,32 @@ class GameStarter:
 
     # Steps -----------------------------------------------------------------------------------------------------
 
-    def _find(self, image, name, threshold=0.85):
-        tpl = self.templates.get(name)
-        if image is None or tpl is None or image.shape[0] < tpl.shape[0] or image.shape[1] < tpl.shape[1]:
+    def _ui(self, pid):
+        """The game's UI read from memory (game/ui.py), or None while the client is not far enough to be read."""
+        if pid not in self.uis:
+            try:
+                process = Process(pid)
+                self.uis[pid] = (process, Ui(JVM(process)))
+            except Exception as error:
+                self.debug(f"start: the game is not readable yet ({type(error).__name__}: {error})")
+                return None
+        return self.uis[pid][1]
+
+    def _screen(self, pid):
+        """login_screen() of the game, None also while it cannot be read."""
+        ui = self._ui(pid)
+        try:
+            return login_screen(ui) if ui is not None else None
+        except Exception:
             return None
-        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(image, tpl, cv2.TM_CCOEFF_NORMED))
-        if score < threshold:
-            return None
-        return loc[0] + tpl.shape[1] // 2, loc[1] + tpl.shape[0] // 2
+
+    def _close(self):
+        for process, _ in self.uis.values():
+            try:
+                process.close()
+            except Exception:
+                pass
+        self.uis.clear()
 
     def _check_pilot(self, world):
         """The logged-in pilot is the one the bot farms with: its rank close to the last run's. Another pilot of the
@@ -116,18 +141,6 @@ class GameStarter:
             _save_state({"pilot_rank": ranks})
 
     @staticmethod
-    def _has_pilot(image, spot):
-        """A pilot row has the green "Server Online" (or a coloured status) line under the name; the "Create new
-        pilot" row and empty space below the list do not."""
-        x, y = spot
-        area = image[max(0, y + 18):y + 42, max(0, x - 10):x + 110]
-        if area.size == 0:
-            return False
-        b, g, r = area[:, :, 0].astype(int), area[:, :, 1].astype(int), area[:, :, 2].astype(int)
-        coloured = ((g > 150) & (g > r + 60) & (g > b + 60)) | ((r > 150) & (r > g + 60))  # online green / offline red
-        return int(coloured.sum()) >= 15
-
-    @staticmethod
     def _game_pid():
         """The client (not the launcher's own Java process): the one with the 'PirateGalaxy Version' window."""
         for pid in location.game_pids():
@@ -139,23 +152,21 @@ class GameStarter:
         if self.stop.wait(seconds):
             raise StartFailed("stopped")
 
-    def _save_screen(self, image, what):
-        try:
-            LOG_DIR.mkdir(exist_ok=True)
-            path = LOG_DIR / f"start-{what}-{time.strftime('%Y%m%d-%H%M%S')}.png"
-            cv2.imwrite(str(path), image)
-            return path
-        except Exception:
-            return None
-
     def start(self):
         """Starts the game and logs in. Returns the game's process id; raises StartFailed."""
+        try:
+            return self._start()
+        finally:
+            self._close()
+
+    def _start(self):
         pid = self._game_pid()
         if pid:
             # Server mode keeps the game when only the bot restarts (tools/server/session.sh): logged in, the bot takes
             # it over; still at the login screen or the pilot list, it logs in from there.
             world = self.read_world(pid)
-            if world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and                     (world.hitpoints or world.dead):
+            if world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and \
+                    (world.hitpoints or world.dead) and self._screen(pid) is None:
                 self._check_pilot(world)
                 return pid
             self.log("info", "The game is open but not logged in; logging in")
@@ -206,10 +217,16 @@ class GameStarter:
     def _login(self, pid, internal, moved):
         inp = BackgroundInput(pid)
         started = time.monotonic()
-        clicks = {"login": 0, "pilot": 0}
-        list_area = None
+        clicks = {"login": 0, "pilot": 0, "menu": 0}
+        rows_seen = None
         last_click = -1e9
+        waiting_since = 0.0
         last_read = 0.0
+        # The session in memory before logging in: after a logout the old one stays and reads as logged in (with the
+        # ship in orbit); between the login screens (loading) no login screen shows either, and the bot took that for
+        # a login (2026-12-02 13:48:20, then the pilot list came up). Only a new player object counts.
+        before = self.read_world(pid)
+        stale = before.player_ref if before is not None else None
         while True:
             if not self._game_pid():
                 raise StartFailed("the game closed during login")
@@ -221,47 +238,65 @@ class GameStarter:
                 # A shot-down ship reads hull 0 (2026-11-17 23:59: the login wait never ended after a restart while
                 # dead); "dead" is read from the same ship properties, so it also means the ship is loaded.
                 if world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and \
-                        (world.hitpoints or world.dead):
+                        (world.hitpoints or world.dead) and (stale is None or world.player_ref != stale) and \
+                        self._screen(pid) is None:
                     self._check_pilot(world)
                     self.log("info", f"Game started and logged in ({time.monotonic() - started:.0f} s)")
                     return pid
             if time.monotonic() - started > LOGIN_TIMEOUT_S:
-                win = game_window(pid)
-                shot = self._save_screen(capture(win.hwnd), "stuck") if win else None
-                raise StartFailed(f"login did not finish in {LOGIN_TIMEOUT_S} s"
-                                  + (f" (screen saved: {shot.name})" if shot else ""))
+                raise StartFailed(f"login did not finish in {LOGIN_TIMEOUT_S} s (the game shows "
+                                  f"{self._screen(pid) or 'no login screen'})")
             if time.monotonic() - last_click < CLICK_GAP_S:
                 self._sleep(0.3)
                 continue
-            win = game_window(pid)
-            image = capture(win.hwnd) if win else None
-            title = self._find(image, "select_pilot_title")
-            login = self._find(image, "login_button")
-            if title is not None:
-                # Only a list that has stopped changing: a click while it was still being drawn logged into
-                # another pilot (rank 2 instead of 90, 2026-11-20 14:19; the rows never change order).
-                area = image[title[1]:title[1] + 340, max(0, title[0] - 150):title[0] + 170].astype(np.int16)
-                still = list_area is not None and list_area.shape == area.shape and \
-                    float(np.abs(area - list_area).mean()) < LIST_STILL_DIFF
-                list_area = area
-                if not still:
-                    self._sleep(0.7)
-                    continue
-                spot = (title[0] + TOP_ROW[0], title[1] + TOP_ROW[1] + ROW_STEP * (self.pilot_row - 1))
-                if not self._has_pilot(image, spot):
-                    shot = self._save_screen(image, "pilot")
-                    raise StartFailed(f"no pilot in row {self.pilot_row} of the pilot list (Settings: Pilot to log in)"
-                                      + (f" (screen saved: {shot.name})" if shot else ""))
-                what = "pilot"
-            elif login is not None:
-                spot, what = login, "login"
-            else:
-                self._sleep(0.5)  # loading, or a screen without a known button yet
+            ui = self._ui(pid)
+            try:
+                button, what, rows_seen = self._login_step(ui, rows_seen) if ui is not None else (None, None, None)
+            except StartFailed:
+                raise
+            except Exception as error:  # the login screens being built
+                self.debug(f"start: UI read failed ({type(error).__name__}: {error})")
+                button, what = None, None
+            if button is None:
+                self._sleep(0.5)  # loading, a list still filling, or no login screen yet
                 continue
+            if not button.enabled:
+                # The client disables Login while it waits for the server's answer (class_777: setEnabled(false), then
+                # the login); clicks then do nothing. 2026-12-19 08:30: six clicks in 23 s on a disabled button ->
+                # "the login click does not take", then the game went back to its menu (the server had not let the
+                # killed game's session go yet). Wait for the answer instead.
+                if what == "login" and not waiting_since:
+                    waiting_since = time.monotonic()
+                    self.debug("start: Login is disabled: the game is waiting for the server")
+                self._sleep(0.5)
+                continue
+            if waiting_since:
+                self.debug(f"start: the login screen took clicks again after {time.monotonic() - waiting_since:.0f} s")
+                waiting_since = 0.0
             clicks[what] += 1
             if clicks[what] > MAX_CLICKS:
-                shot = self._save_screen(image, what)
-                raise StartFailed(f"the {what} click does not take" + (f" (screen saved: {shot.name})" if shot else ""))
-            self.debug(f"start: clicking {what} at {spot}")
-            inp.click(*spot)  # marks the game active itself (once per window)
+                raise StartFailed(f"the {what} click does not take")
+            self.debug(f"start: clicking {what} ({button.name}) at {button.centre}")
+            inp.click(*button.centre)  # marks the game active itself (once per window)
             last_click = time.monotonic()
+
+    def _login_step(self, ui, rows_seen):
+        """(button to click, which, pilot rows seen) for the login screen shown; (None, None, rows) when nothing is to
+        be clicked yet. The pilot list counts as filled once two reads show the same rows (a click while it was being
+        drawn logged into another pilot: rank 2 instead of 90, 2026-11-20 14:19)."""
+        pilots = ui.window("PilotSelectionWindow")
+        if pilots is not None:
+            rows = ui.rows(pilots, "PilotSelectionItemButton")
+            if [r.name for r in rows] != rows_seen:
+                return None, None, [r.name for r in rows]
+            if len(rows) < self.pilot_row:
+                raise StartFailed(f"no pilot in row {self.pilot_row} of the pilot list ({len(rows)} pilots; Settings: "
+                                  f"Pilot to log in)")
+            return rows[self.pilot_row - 1], "pilot", rows_seen
+        form = ui.window("LoginWindow")
+        if form is not None:
+            return next((w for w in ui.walk(form) if w.name == "login"), None), "login", None
+        menu = ui.window("MainMenuWindow")
+        if menu is not None:
+            return next((w for w in ui.walk(menu) if w.name == "ContinueButton"), None), "menu", None
+        return None, None, None

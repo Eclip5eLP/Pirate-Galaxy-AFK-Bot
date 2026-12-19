@@ -9,7 +9,7 @@ from .patrol import Patrol
 from ..data import myzen
 from ..learn.learner import etype_of
 from .constants import *  # noqa: F401,F403
-from .util import _is_orb, _same_place
+from .util import _is_orb, _same_place, _load_state, _save_state
 
 
 class FarmMixin:
@@ -63,8 +63,10 @@ class FarmMixin:
         cfg = self.config
         if self.patrol_centre is None and not self.leaving:  # just arrived on a new destination planet
             self.patrol_centre = (world.x, world.y)
+        self._fire_tick_start(time.monotonic())
         blaster, collector, repair, attacks, buffs = self._items(world)
         self.weapon_range = blaster.range if blaster is not None and blaster.range else 3000.0
+        self.blaster_cd = blaster.cooldown if blaster is not None and blaster.cooldown else 1.65
         share = self._energy_share(world)
         tick_now = time.monotonic()
         self.cooldown_factor = world.cooldown_factor or 1.0
@@ -99,7 +101,7 @@ class FarmMixin:
         # Repair below the line, or when the hull will be there within RETREAT_LOOKAHEAD_S at the current damage rate
         # (the run of 20:55 fell 56% -> 34% in 3 s before the first press).
         self._repair_tick(repair, hull, cfg, damage_rate, world, now)
-        if cfg.use_drones and world.drones:
+        if world.drones:
             self._manage_drones(world, hull)
         self.at_field = False  # set again by _refill this tick if the ship is collecting at a field
 
@@ -124,6 +126,10 @@ class FarmMixin:
         # A squad closing in comes first; its escape avoids strike blasts (see _best_escape). The dodge ran before
         # everything and held the ship beside a marker while a squad closed from 5,500 to 885 (user; Vénar 17:06:43-54,
         # death).
+        # High level farming dodges again (user, 2026-11-23): without it strikes landed within 1,500 of the ship 68% of
+        # the time instead of 42% and cost ~2x the hull per fighting hour (Earth logs 2026-11-22/23). The dodges that
+        # led into Signor groups (2026-11-22 10:27, 11:57, 13:32) are prevented in _dodge_strike: no spot within the
+        # aggro reach of enemies not attacking yet.
         if not evading and self._dodge_strike(world):
             return
         # A squad dropping in at its spawn point (user, 2026-11-15: squads respawn at a fixed spot, dropping from the
@@ -151,6 +157,10 @@ class FarmMixin:
                 # attackers on the ship, not one shot fired, 65% -> 0% (Vénar 23:59:53-00:00:14).
                 self._shoot_back(world, [u for u in enemies if self._attacking(world, u)], blaster, attacks)
                 return
+
+        if cfg.mode == "stash" and not self.refilling and not self.leaving \
+                and self._stash_dash(world, enemies, hull, repair, blaster, collector):
+            return
 
         # Gold blueprints first, even with enemies attacking (user: they are the point of blueprint farming and very
         # rare). Only a squad (above) or a hull below the retreat line comes before them.
@@ -233,6 +243,8 @@ class FarmMixin:
                 advice = True
         else:
             self.advice_won_since = None
+        # High level farming retreats again (user, 2026-11-23): without it the close Harvester fights on Earth ended in
+        # death (4 of 24 from 13:41 to 00:31) where retreats had saved them before (8 of 20, some at 1-12% hull).
         if advice is not None and advice != in_trouble:
             self._learn_note(f"retreat-{advice}", f"learning: {'retreating' if advice else 'fighting on'} at "
                                                   f"{hull * 100:.0f}% hull ({len(attackers)} attackers"
@@ -278,10 +290,13 @@ class FarmMixin:
                 # Keep shooting while flying away (user: "run and kill them at the same time"); fire keys and a
                 # right-click selection do not stop the flight.
                 self._shoot_back(world, attackers, blaster, attacks)
-            else:
+                return
+            if not self.refilling:
                 self.status = f"Waiting for repair ({hull * 100:.0f}% hull)"
                 self.target_id = None
-            return
+                return
+            # Nothing close and energy to collect: collect it (the repair costs energy too). Standing still for the
+            # repair with 0% energy waited forever on Terasa (2026-12-14 20:51, 5% hull after leaving the hangar).
         # Against higher-level enemies no new fight while repair cools down, whatever the hull: Vénar 22:40:50 a fight
         # started at 100% hull with repair on cooldown, 4 Signors joined, dead in 19 s (fight back only).
         no_repair_fights = self.caution == "lower" and repair_waiting
@@ -319,11 +334,14 @@ class FarmMixin:
         # for 60 s every time others stood between, and the bot chased targets 24,000 away instead (run 22:51).
         self.path_blockers = {k: v for k, v in self.path_blockers.items() if now - v[0] < BLOCKER_MEMORY_S}
         blockers = [u for u in self._enemy_units(world) if u.unit_id in self.path_blockers and self._can_clear(u)
-                    and self._clear_allowed(world, u, hull, attackers)]
+                    and self._clear_allowed(world, u, hull, attackers)] if cfg.mode != "stash" else []
         # The hull line only holds back while repair is cooling down, as for other fights: at 49% hull with repair
         # ready the bot neither cleared the way nor gave the blocked target up, and stood still (run 00:04:33).
         hurt = (hull < self.eff_engage_min and repair_waiting) or no_repair_fights
-        if any(not self._is_stun_turret(u) for u in attackers) and self._leave_stun_zone(world):
+        # Not in High level farming: fight where the ship stands. Leaving the reach kept the ship against a wall for
+        # 90 s without a shot, and it died three times on Earth (2026-11-22 14:35, 15:02, 15:25; user).
+        if self.caution != "high" and any(not self._is_stun_turret(u) for u in attackers) \
+                and self._leave_stun_zone(world):
             return  # other enemies on the ship inside a Stun Turret's reach: out of the stun first
         # Pull the attackers to a clear spot before fighting them (user, 2026-11-16 recordings).
         if self._pull(world, attackers, blaster, attacks):
@@ -454,9 +472,10 @@ class FarmMixin:
 
     def _repair_tick(self, repair, hull, cfg, damage_rate, world, now):
         """Press the repair when the hull is (about to be) below the line; else hold everything for it."""
-        if repair and repair.ready and not repair.is_active and (
+        early = self._stash_heal(world, hull)
+        if repair and repair.ready and not repair.is_active and (early or (
                 hull < cfg.repair_below or hull - damage_rate * RETREAT_LOOKAHEAD_S < cfg.repair_below
-                or self._smart_heal(world, hull)) and not self._repair_held(world, hull):
+                or self._smart_heal(world, hull) or self._top_up(world, hull)) and not self._repair_held(world, hull)):
             # Same one-at-a-time rule as the other skills: a repair pressed in the same second as a blaster shot did
             # not take, the next one 3 s later did, with 9 attackers (10:36:56). Hold the blaster and repair as soon
             # as its cycle is over.
@@ -464,12 +483,53 @@ class FarmMixin:
                 if self._skill(repair):
                     self.weapon_hold = now + (repair.warmup or 0.0) + CAST_MARGIN_S + WEAPON_GAP_S
                     self.repair_wanted = False
+                    self._fire_count("repair pressed")
             else:
                 # Repair first: hold the blaster and every other skill until the repair can go.
                 self.repair_wanted = True
                 self.weapon_hold = max(self.weapon_hold, now + 1.0)
         else:
             self.repair_wanted = False
+
+    def _top_up(self, world, hull):
+        """High level farming: repair out of combat below HIGH_TOP_UP_BELOW, so the next group is not met at 64%
+        with the repair held back (Earth 2026-11-22 16:19; user: 60%, not higher)."""
+        return self.caution == "high" and hull < HIGH_TOP_UP_BELOW \
+            and not any(self._attacking(world, u) for u in world.units)
+
+    def _start_energy_trip(self, why):
+        """Refill on Terasa (Antares: energy in its landing zone; the user's fallback), then go back to the current
+        destination. The blueprint plan keeps updating where the trip goes back to (bpcompletion)."""
+        self.energy_trip = {"destination": self.destination, "home_planet": self.home_planet}
+        self.destination = ENERGY_PLANET
+        self.patrol_centre = None
+        self._log("warning", f"{why}; flying to {ENERGY_PLANET} to refill, then back")
+
+    def _energy_trip_first(self, world, where):
+        """Low on energy before setting off: the normal collection is a field in the destination's landing zone, else
+        the Terasa fallback after landing (2026-11-15). Only for a destination where landing found no field before
+        (learned, state "no_landing_energy") the trip starts here, saving the flight there and back. True if started."""
+        if self.config.mode == "fly" or self.energy_trip is not None or \
+                self._energy_share(world) >= self.config.refill_below:
+            return False
+        home = self._home_name()
+        if not any(_same_place(z, home) for z in _load_state().get("no_landing_energy") or []) or \
+                not self._energy_planet_ok(world):
+            return False
+        self._start_energy_trip(f"{self._energy_share(world) * 100:.0f}% energy {where}, and {home} has no energy "
+                                f"field in its landing zone")
+        return True
+
+    def _refill_here_first(self, world):
+        """Low on energy (below "Refill below energy", or a refill under way) with an energy field close by: refill on
+        this planet before leaving for another or for a hangar. Arriving at 0% starts the Terasa trip again, and a
+        hangar cannot repair without energy: restarted on Terasa at 0% next to its field, the bot left for the Mantis
+        Hive at once (2026-12-14 21:03). True while it should stay; the refill ends it."""
+        if self.refilling or self._energy_share(world) < self.config.refill_below:
+            if self._field_near(world, LAND_FIELD_RANGE):
+                self.refilling = True
+                return True
+        return False
 
     def _energy_tick(self, share, cfg, world, now):
         """Energy guardrails: very low energy, start refilling, the landing check, the energy trip back."""
@@ -512,17 +572,18 @@ class FarmMixin:
                 # Guardrail (user, 2026-11-15): landed low on energy (after a death, or to land again) and no energy
                 # in the landing zone: do not look for a field elsewhere on this planet. Refill on Terasa (Antares)
                 # and come back (user's fallback); if Terasa cannot be reached, go to orbit and stop.
+                dry = _load_state().get("no_landing_energy") or []
+                if (world.current_planet or "").lower() not in (z.lower() for z in dry):
+                    _save_state({"no_landing_energy": dry + [world.current_planet]})
                 if self._energy_planet_ok(world):
-                    self.energy_trip = {"destination": self.destination, "home_planet": self.home_planet}
-                    self.destination = ENERGY_PLANET
-                    self.patrol_centre = None
-                    self._log("warning", f"Landed with {share * 100:.0f}% energy and no energy field in the landing "
-                                         f"zone; flying to {ENERGY_PLANET} to refill, then back")
+                    self._start_energy_trip(f"Landed with {share * 100:.0f}% energy and no energy field in the "
+                                            f"landing zone")
                 else:
                     self._log("warning", f"Landed with {share * 100:.0f}% energy and no energy field in the landing "
                                          f"zone; going to orbit to stop")
                     self.stop_in_orbit = True
-            elif cfg.refill_on_land and share < 0.995 and near_field:
+            elif cfg.refill_on_land and share < 0.995 and near_field and cfg.mode != "stash":
+                # (Stash Finder uses ~1% per stash: topping up 91% -> 99% took 2 min, 2026-12-17)
                 self._log("info", f"Landed next to an energy field; refilling to full first ({share * 100:.0f}%)")
                 self.refilling = True
                 self.land_refill = True
@@ -605,8 +666,39 @@ class FarmMixin:
                 enemies.append(u)
         return enemies
 
+    def _fire_tick_start(self, now):
+        """Fire accounting (user, 2026-11-23: why is the blaster held back?). At the start of each farm tick, the tick
+        before is booked: if it had attackers and pressed nothing through _fire/_fight, under "no shot: <status>".
+        Every FIRE_SUMMARY_S of fighting, and when a fight ends, one summary line goes to the debug log."""
+        prev = getattr(self, "fire_prev", None)
+        stats = self.__dict__.setdefault("fire_stats", {})
+        if prev is not None and prev[1] > 0:
+            if not getattr(self, "fire_counted", False):
+                words = (self.status or "?").split()
+                self._fire_count("no shot: " + " ".join(words[:2]))
+            self.__dict__.setdefault("fire_gaps", []).append(now - prev[0])
+            if getattr(self, "fire_since", None) is None:
+                self.fire_since = prev[0]
+        self.fire_counted = False
+        attackers = getattr(self, "fire_attackers", 0)
+        self.fire_prev = (now, attackers)
+        since = getattr(self, "fire_since", None)
+        if stats and since is not None and (attackers == 0 or now - since >= FIRE_SUMMARY_S):
+            self._fire_summary(now - since)
+
+    def _fire_summary(self, seconds):
+        stats, gaps = self.fire_stats, getattr(self, "fire_gaps", [])
+        shots = stats.get("blaster shot", 0)
+        possible = seconds / (getattr(self, "blaster_cd", 1.65) or 1.65)
+        reasons = ", ".join(f"{k} {v}" for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
+        tick = f"avg {sum(gaps) / len(gaps) * 1000:.0f} ms, max {max(gaps) * 1000:.0f} ms" if gaps else "?"
+        self._debug(f"fire stats {seconds:.0f} s: {len(gaps)} ticks ({tick}); blaster {shots} of ~{possible:.0f} "
+                    f"possible; {reasons}")
+        self.fire_stats, self.fire_gaps, self.fire_since = {}, [], None
+
     def _trace_tick(self, now, world, enemies, share, repair, evading):
         """Once a second: one trace line with the ship's state and the attackers (debug log)."""
+        self.fire_attackers = sum(1 for u in enemies if self._attacking(world, u))
         if now - self.last_trace >= 1.0:
             # One line per second for log analysis: ship state always, the nearest squad member when one is known.
             self.last_trace = now
@@ -614,7 +706,10 @@ class FarmMixin:
                 if world.hitpoints is not None and world.max_hitpoints else "?"
             attacking = sum(1 for u in enemies if self._attacking(world, u))
             text = (f"trace ship ({world.x:.0f}, {world.y:.0f}) hull {hull_text} energy {share * 100:.0f}% "
-                    f"attackers {attacking} repair {'ready' if repair and repair.ready else 'not ready'}")
+                    f"attackers {attacking} repair {'ready' if repair and repair.ready else 'not ready'}"
+                    f" speed {world.speed or 0:.0f}{' HELD' if world.held else ''}")
+            if world.move_target is not None:
+                text += f" flying to ({world.move_target[0]:.0f}, {world.move_target[1]:.0f})"
             threats = self._threats()
             if threats:
                 x, y, vx, vy = min(threats, key=lambda t: math.hypot(world.x - t[0], world.y - t[1]))
@@ -626,6 +721,9 @@ class FarmMixin:
 
     def _roam(self, world, local, cfg, now, home_x, home_y):
         """Nothing to fight or collect: fly to the last enemy sighting, patrol, return to the farm spot or wait."""
+        if cfg.mode == "stash":
+            self._stash_roam(world)
+            return
         if self.last_enemy_spot and any(math.hypot(u.x - self.last_enemy_spot[0], u.y - self.last_enemy_spot[1])
                                         < self._aggro_reach(u) + 2000 for u in self._enemy_units(world)):
             self.last_enemy_spot = None
@@ -692,6 +790,20 @@ class FarmMixin:
         self.status = self.leaving
 
     def _seek_areas(self, world, focus=True):
+        """_seek_areas_now, kept SEEK_AREAS_CACHE_S per planet, search and focus: it went through every learned
+        sighting cell on each patrol tick (~5 s per 60 fight ticks in the profile of 2026-11-23 01:17)."""
+        key = (world.planet_map, world.current_planet, id(self.seek), tuple(self.seek["names"]),
+               tuple(self.seek.get("spawners", [])), str(self.seek.get("levels")), focus)
+        cached = getattr(self, "seek_areas_cache", None)
+        now = time.monotonic()
+        if cached is not None and cached[0] == key and now - cached[1] < SEEK_AREAS_CACHE_S:
+            self.seek_focus = cached[3]
+            return list(cached[2])
+        areas = self._seek_areas_now(world, focus)
+        self.seek_areas_cache = (key, now, list(areas), self.seek_focus)
+        return areas
+
+    def _seek_areas_now(self, world, focus=True):
         """Site spawn areas of the sought enemies (and their spawners), at the sought levels when the site's level
         labels were read. Then, also as the fallback for unread labels: an enemy's areas where it was learned only at
         other levels are left out (Lustra: the Custodian Commanders west and in the

@@ -76,8 +76,8 @@ def _is_orb(unit):
 
 def _same_place(zone, name):
     """True if a zone id (or display name) and a display name are the same place: "Gemini3" ~ "Prosperous",
-    "Vénar" ~ "venar"."""
-    return myzen.normalize(assets.display_name(zone)) == myzen.normalize(name)
+    "Vénar" ~ "venar", "Sol3Moon1" ("The Moon") ~ "Moon"."""
+    return myzen.place_key(assets.display_name(zone)) == myzen.place_key(name)
 
 
 class StopBot(Exception):
