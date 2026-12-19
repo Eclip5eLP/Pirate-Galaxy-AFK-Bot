@@ -32,13 +32,18 @@ _GET_DESKTOP_ID = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HW
 
 
 class VirtualDesktops:
+    """Without the interface (Wine 11 has no class for it: CoCreateInstance gives REGDB_E_CLASSNOTREG, which stopped
+    the bot right after login) the object still builds and its queries raise OSError, which every caller handles."""
+
     def __init__(self):
         _ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
         self._ptr = ctypes.c_void_p()
+        self.error = None
         result = _ole32.CoCreateInstance(ctypes.byref(CLSID_VirtualDesktopManager), None, CLSCTX_ALL,
                                          ctypes.byref(IID_IVirtualDesktopManager), ctypes.byref(self._ptr))
         if result != 0:
-            raise OSError(result, "IVirtualDesktopManager not available")
+            self.error = OSError(result, "IVirtualDesktopManager not available")
+            return
         vtable = ctypes.cast(ctypes.cast(self._ptr, ctypes.POINTER(ctypes.c_void_p))[0],
                              ctypes.POINTER(ctypes.c_void_p))
         # IUnknown takes slots 0-2, then IsWindowOnCurrentVirtualDesktop, GetWindowDesktopId, MoveWindowToDesktop.
@@ -46,6 +51,8 @@ class VirtualDesktops:
         self._get_desktop_id = _GET_DESKTOP_ID(vtable[4])
 
     def is_on_current(self, hwnd):
+        if self.error is not None:
+            raise self.error
         value = wintypes.BOOL()
         result = self._is_on_current(self._ptr, hwnd, ctypes.byref(value))
         if result != 0:
@@ -53,6 +60,8 @@ class VirtualDesktops:
         return bool(value.value)
 
     def desktop_id(self, hwnd):
+        if self.error is not None:
+            raise self.error
         value = GUID()
         result = self._get_desktop_id(self._ptr, hwnd, ctypes.byref(value))
         if result != 0:
