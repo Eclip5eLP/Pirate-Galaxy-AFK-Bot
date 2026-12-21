@@ -32,7 +32,7 @@ _GET_DESKTOP_ID = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HW
 
 
 class VirtualDesktops:
-    """Without the interface (Wine 11 has no class for it: CoCreateInstance gives REGDB_E_CLASSNOTREG, which stopped
+    """Without the interface (Wine has no class for it: CoCreateInstance gives REGDB_E_CLASSNOTREG, which stopped
     the bot right after login) the object still builds and its queries raise OSError, which every caller handles."""
 
     def __init__(self):

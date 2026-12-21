@@ -1,6 +1,6 @@
 # PG Bot
 
-An AFK farming bot for **Pirate Galaxy** (Windows). It reads what the game shows from the game's memory (read only:
+An AFK farming bot for **Pirate Galaxy** (Windows, or Linux with Wine). It reads what the game shows from the game's memory (read only:
 nothing is ever written to the game) and plays with normal mouse and keyboard input sent to the game window, so you
 can keep using your PC while it farms.
 
@@ -31,7 +31,7 @@ When travelling between planets it uses **Hyperjump** if the jump leaves energy 
 
 ## Requirements
 
-- Windows 10 or 11.
+- Windows 10 or 11 (Linux: see below).
 - Pirate Galaxy installed with its own launcher (the standalone client). The game must be logged in once with
   **Remember me**, so the bot can log in by itself.
 - Python 3.13 (64-bit) from [python.org](https://www.python.org/downloads/windows/), with "tcl/tk" (on by default).
@@ -57,6 +57,31 @@ py -3.13 run_gui.py
 Stopping: **Stop in orbit** finishes the current fight and nearby loot, takes off and stops once in orbit (the safe
 way). **Stop** stops at once. The game window can be any size; the bot finds its screens by their position on the
 window edges and centre.
+
+## Linux (Wine)
+
+The bot and the game run together on a hidden display (gamescope) with its own mouse and keyboard, so your desktop
+stays free. You do not see the game or the bot window while it runs: use the remote page (below) or the log files.
+This setup runs with Wine 10 on Ubuntu; other versions are not tested.
+
+You need:
+
+- Wine and `gamescope`, and a graphics driver that works with gamescope.
+- The game installed in a Wine prefix (default `~/.wine`) and logged in once with **Remember me**.
+- Python 3.13 for Windows (64-bit, from python.org) installed in the same prefix:
+  `wine python-3.13.x-amd64.exe`
+
+Then, in the bot's folder:
+
+```
+./linux/setup.sh    # installs the packages and opens the bot window: choose mode and settings, link the remote page
+./linux/start.sh    # starts the bot and the game on the hidden display
+./linux/stop.sh     # stops the bot in orbit, then closes the game and the display
+```
+
+Close the game and the bot window on your desktop before `start.sh`. Do not press **Start** in the window `setup.sh`
+opens: there the bot would use your own mouse. Another prefix or Wine build: put lines like
+`WINEPREFIX="$HOME/Games/pg"` in `linux/local.env` (all settings are listed in `linux/common.sh`).
 
 ## Your data
 

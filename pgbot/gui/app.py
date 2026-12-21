@@ -1131,14 +1131,14 @@ class ControlApp:
         def send():
             from ..game import chat
             from ..game.ui import Ui
-            from ..input.background import BackgroundInput
+            from ..input.real import game_input
             from ..mem.jvm import JVM
             from ..mem.process import Process
             entry["state"] = "typing"
             try:
                 with Process(pids[0]) as process:
                     jvm = JVM(process)
-                    ChatSender(BackgroundInput(pids[0]), Ui(jvm), lambda: chat.bar_state(jvm)).send(
+                    ChatSender(game_input(pids[0]), Ui(jvm), lambda: chat.bar_state(jvm)).send(
                         channel, entry["text"])
                 entry.update(state="typed", typed_at=time.time())
             except Exception as error:

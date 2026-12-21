@@ -22,7 +22,8 @@ from ..game.ui import Ui
 from ..data import myzen
 from ..gui.monitor import LogEvent
 from ..input import awake, window
-from ..input.background import BackgroundInput, GameWindowGone
+from ..input.background import GameWindowGone
+from ..input.real import game_input, under_wine
 from ..input.vdesktop import VirtualDesktops
 from ..mem.jvm import JVM, SnapshotFailed
 from ..mem.process import MemoryReadError, Process, find_pids
@@ -159,7 +160,7 @@ class Bot(
         self._guard_thread = None
         self.last_zone = None
         # Kept for the bot's lifetime (not reset per run). These used to be created on first use.
-        self.input = None  # BackgroundInput while a game runs
+        self.input = None  # the input (input/real.py game_input) while a game runs
         self.chat_queue = []  # chat messages from the remote page (entries kept by the GUI), sent at a calm moment
         self.travel_seen = None  # (monotonic time the trip was first seen, trip seconds) while travelling
         self.hyperjump_tries, self.hyperjump_next = 0, 0.0  # at most two hyperjump tries per trip
@@ -425,7 +426,10 @@ class Bot(
             self.jvm = JVM(process)
             self.reader = GameReader(self.jvm)
             self.ui = Ui(self.jvm)
-            self.input = BackgroundInput(self.pid)
+            self.input = game_input(self.pid)
+            if under_wine():
+                self._log("info", "Running under Wine: real mouse and keyboard input, with the game in front "
+                                  "(linux/start.sh gives them a display of their own)")
             self.desktops = VirtualDesktops()
             self.orbs = OrbMemory()
             # Its own read-only handle: the bot's reads must never share state with the background thread.
@@ -435,7 +439,8 @@ class Bot(
             # flag was still set from the first run, the new book never started, the catalogue never came and BP
             # Completion waited in the hangar until the watchdog paused the bot (04:31).
             self.blueprints_started = False
-            if self._guard_thread is None or not self._guard_thread.is_alive():
+            # Under Wine the game must be in front for its input, so nothing may push it back.
+            if not under_wine() and (self._guard_thread is None or not self._guard_thread.is_alive()):
                 self._guard_thread = threading.Thread(target=self._guard, name="window-guard", daemon=True)
                 self._guard_thread.start()
             try:

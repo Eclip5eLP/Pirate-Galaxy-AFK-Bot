@@ -22,7 +22,7 @@ import time
 from ..game import location
 from ..game.ui import Ui
 from ..input import vdesktop_move
-from ..input.background import BackgroundInput
+from ..input.real import game_input
 from ..input.window import windows_of
 from ..mem.jvm import JVM
 from ..mem.process import Process
@@ -215,7 +215,7 @@ class GameStarter:
                         pass  # not ready yet (no view): next round
 
     def _login(self, pid, internal, moved):
-        inp = BackgroundInput(pid)
+        inp = game_input(pid)
         started = time.monotonic()
         clicks = {"login": 0, "pilot": 0, "menu": 0}
         rows_seen = None

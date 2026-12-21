@@ -1,0 +1,4 @@
+# Versions that work under Wine (newer numpy needs functions Wine 10 lacks).
+numpy==2.1.3
+opencv-python-headless==4.12.0.88
+beautifulsoup4>=4.12
