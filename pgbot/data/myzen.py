@@ -849,12 +849,21 @@ def blueprint_drops(name):
     return [bp for bp in data["blueprints"] if label(bp) == name and bp["enemies"]]
 
 
+# The site lists Sol's Imperial enemies as Mantis in its drops (user, 2026-12-22; all Harvesters, part of the Snipers and
+# turrets). On Mars, the Moon and Earth the bot has only ever seen the Imperial ones of these.
+IMPERIAL_PLANETS = {"mars", "moon", "earth"}
+IMPERIAL_IN_SOL = {"harvester", "sniper", "signor", "rocket turret", "shock turret", "attack drone"}
+
+
 def full_enemy_names(drop):
     """Enemy names with their faction as the game shows them: "Avenger" + Mantis -> "Mantis Avenger"."""
     factions = drop["factions"] or [""]
+    in_sol = bool(drop.get("planets")) and all(place_key(p) in IMPERIAL_PLANETS for p in drop["planets"])
     names = []
     for i, name in enumerate(drop["enemies"]):
         faction = factions[i] if i < len(factions) else factions[0]
+        if in_sol and faction == "Mantis" and name.lower() in IMPERIAL_IN_SOL:
+            faction = "Imperial"
         names.append(name if not faction or name.lower().startswith(faction.lower()) else f"{faction} {name}")
     return names
 
@@ -975,11 +984,7 @@ def enemy_areas(display_name, full_names, levels=None):
     points = []
     spots = info.get("spots", {})
     for name in full_names:
-        spot = spots.get(spot_id(name))
-        if spot is None and is_squad_leader(name):
-            # The site has no spot list for Death Squad leaders; its Death Squad overlay is where they fly (user,
-            # 2026-11-20: Antares' Custodian Commanders are single units, but the site's "DS" is them).
-            spot = spots.get("DeathSquad")
+        spot = _overlay(spots, name)
         if not spot:
             continue
         labels = spot.get("labels") or []
@@ -999,10 +1004,23 @@ FOCUS_RADIUS = 25000       # spawn values within this distance add up (the bot f
 FOCUS_SHARE = 0.4          # areas worth at least this share of the best are patrolled
 
 
+# Enemies the game shows without a faction in Sol: the site's drops say "Mantis Harvester", its map there
+# "ImpHarvester", the game "Harvester" (user, 2026-12-22; 90 kills of Earth's R60 "Harvester" gave 6.5 AM Wormhole
+# Collector and 2 Sol Savage Attack Turret parts, both "Mantis Harvester" drops on the site).
+NO_FACTION = {"harvester"}
+FACTIONS = {"mantis", "imperial"}
+
+
 def _overlay(spots, name):
     spot = spots.get(spot_id(name))
     if spot is None and is_squad_leader(name):
+        # The site has no spot list for Death Squad leaders; its Death Squad overlay is where they fly (user,
+        # 2026-11-20: Antares' Custodian Commanders are single units, but the site's "DS" is them).
         spot = spots.get("DeathSquad")
+    if spot is None:
+        faction, _, bare = name.lower().partition(" ")
+        if faction in FACTIONS and bare in NO_FACTION:
+            spot = spots.get(bare.capitalize()) or spots.get("Imp" + bare.capitalize())
     return spot
 
 
@@ -1140,6 +1158,11 @@ def enemy_matches(unit_name, level, wanted_names, levels=None, exact=True):
     name = _words(unit_name)
     for wanted in wanted_names:
         parts = _wanted_words(wanted)
+        # The game leaves the faction out: Sol's Harvesters (NO_FACTION), and Tau Ceti's humans ("Mender" = the site's
+        # "Raider Mender"; a Mantis one is always "Mantis Mender").
+        if parts[1:] == name and (parts[0] in ("raider", "pirate", "ancient")
+                                  or parts[0] in FACTIONS and " ".join(name) in NO_FACTION):
+            return True
         if len(parts) == len(name) and all(_word_fits(part, word) for part, word in zip(parts, name)):
             return True
         if not exact and parts and all(any(_word_fits(part, word) for word in name) for part in parts):

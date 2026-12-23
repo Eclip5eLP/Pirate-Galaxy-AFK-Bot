@@ -17,6 +17,7 @@ import traceback
 
 from ..game import assets, location
 from ..game.blueprints import BlueprintBook
+from ..game.maintenance import restart_time
 from ..game.state import GameReader
 from ..game.ui import Ui
 from ..data import myzen
@@ -33,7 +34,7 @@ from .orbs import OrbMemory
 from .squadtrack import SquadTracks
 from .gamestart import GameStarter, StartFailed, login_screen
 from .constants import *  # noqa: F401,F403
-from .util import _load_state, _save_state, GameCrashed, GameRestart, StopBot
+from .util import _load_state, _save_state, GameCrashed, GameRestart, ServerMaintenance, StopBot
 from .camera import CameraMixin
 from .actions import ActionsMixin
 from .movement import MovementMixin
@@ -226,6 +227,10 @@ class Bot(
         self.stop_in_orbit = False
         self.reland = False
         self.energy_trip = None
+        self.maintenance_at = None      # announced server maintenance (time.time()), see _note_maintenance
+        self.maintenance_since = None   # waiting for the server since (monotonic)
+        self.maintenance_done = None    # the last maintenance the bot logged in again after
+        self.start_error = None         # the last StartFailed
         self.running = True
         self.status = "Starting"
         self._thread = threading.Thread(target=self._run, name="bot", daemon=True)
@@ -342,9 +347,17 @@ class Bot(
                 # Starting the game is not a loop tick: the watchdog called a planned restart "stuck" while the login
                 # waited (2026-12-04 15:19, 12-05 04:24). The loop's first tick sets it again.
                 self.tick_at = None
+                if self.maintenance_since is not None and not self._wait_for_server():
+                    return
                 pid = self._game_or_start()
                 if pid is None:
-                    return
+                    # A start during the maintenance (crash, planned restart) is refused too (2026-12-19 08:30).
+                    if self.maintenance_since is None and not self._maintenance_now():
+                        return
+                    if self._stop.is_set() or not self._keep_trying():
+                        return
+                    continue
+                self._server_back()
                 try:
                     self._run_game(pid)
                     return
@@ -353,8 +366,16 @@ class Bot(
                         self._log("error", f"Lost the game: {error}")
                     if not getattr(self, "user_paused", False):
                         self.paused = False  # a pause the bot made itself ends with the game (2026-11-27 13:53)
+                except ServerMaintenance:
+                    if not getattr(self, "user_paused", False):
+                        self.paused = False
+                    if self.blueprints is not None:
+                        self.blueprints.stop()
+                        self.blueprints = None
+                    self.maintenance_since = time.monotonic()
+                    continue
                 except GameRestart as reason:
-                    # Planned (memory growth, see GAME_RESTART_AFTER_H): in orbit, out of combat; also while paused by
+                    # Planned (memory growth, see GAME_RESTART_GRACE_H): in orbit, out of combat; also while paused by
                     # the bot itself, and after a rescue that did not react (dead, so never in combat). Not counted as
                     # a crash restart.
                     self._log("info", f"Restarting the game ({reason})")
@@ -485,7 +506,7 @@ class Bot(
         if running is not None:
             # A game left at the login screen or the pilot list (server mode keeps the game when only the bot
             # restarts) goes through GameStarter, which logs in from there; a logged-in one is taken over as it is.
-            if not self.config.start_game or self._logged_in(running):
+            if self.maintenance_since is None and (not self.config.start_game or self._logged_in(running)):
                 return running
         if location.problem():
             self._log("error", f"Game not running, and {location.problem()[0].lower()}{location.problem()[1:]}")
@@ -506,10 +527,16 @@ class Bot(
                 return None
 
         try:
-            return GameStarter(self._log, self._debug, self._stop, read_world, self.config.pilot_row).start()
+            self.start_error = None
+            return GameStarter(self._log, self._debug, self._stop, read_world, self.config.pilot_row).start(
+                logged_out=self.maintenance_since is not None)
         except StartFailed as error:
+            self.start_error = error
             if str(error) != "stopped":
-                self._log("error", f"Could not start the game: {error}")
+                if self.maintenance_since is not None or self._maintenance_now():
+                    self._log("info", f"Not logged in yet: {error}")
+                else:
+                    self._log("error", f"Could not start the game: {error}")
             return None
         finally:
             for process, _ in readers.values():
@@ -737,16 +764,19 @@ class Bot(
         self.progress_time = time.monotonic()
 
     def _game_restart_due(self, latest=False):
-        """Game uptime past GAME_RESTART_AFTER_H (restart at the next orbit), or with latest past
-        GAME_RESTART_LATEST_H (go to orbit for it). Only when the bot may start the game itself."""
+        """Game uptime past the setting restart_after_h (restart at the next orbit), or with latest past that plus
+        GAME_RESTART_GRACE_H (go to orbit for it). Never with 0. Only when the bot may start the game itself."""
+        after = self.config.restart_after_h
+        if after <= 0:
+            return False
         if self.game_since is None or not (self.config.start_game and self.config.restart_after_crash):
             return False
         hours = (time.monotonic() - self.game_since) / 3600
-        due = hours >= (GAME_RESTART_LATEST_H if latest else GAME_RESTART_AFTER_H)
+        due = hours >= (after + GAME_RESTART_GRACE_H if latest else after)
         if due and not self.game_restart_noted:
             self.game_restart_noted = True
             self._log("info", f"The game has run {hours:.1f} h; restarting it at the next stay in orbit (by "
-                              f"{GAME_RESTART_LATEST_H:g} h it goes to orbit for that)")
+                              f"{after + GAME_RESTART_GRACE_H:g} h it goes to orbit for that)")
         return due
 
     def _check_crash(self):
@@ -764,10 +794,75 @@ class Bot(
             text = " ".join(c.title for c in dialog.children if c.title)  # split() below folds line breaks
             raise GameCrashed(f"{dialog.title}: {' '.join(text.split())[:160]}")
 
+    def _note_maintenance(self):
+        """Remember when the server goes down for the maintenance the game announces (about 25 min ahead)."""
+        try:
+            at = self.jvm.consistent(lambda: restart_time(self.jvm), attempts=5)
+        except Exception as error:  # no HUD to read it from right now: what was seen before still counts
+            if not isinstance(error, (LookupError, SnapshotFailed)) or isinstance(error, KeyError):
+                self._debug(f"maintenance countdown: {type(error).__name__}: {error}")
+            return
+        known = self.maintenance_at
+        if at is not None:
+            done = self.maintenance_done
+            if at + MAINTENANCE_AFTER_S < time.time() or (done is not None and abs(at - done) < 600):
+                return  # over already
+            if known is None:
+                self._log("info", f"Server maintenance announced for {time.strftime('%H:%M:%S', time.localtime(at))}; "
+                                  f"the bot logs in again after it")
+            self.maintenance_at = at
+        elif known is not None and known - time.time() > MAINTENANCE_BEFORE_S:
+            self._log("info", "The announced server maintenance was cancelled")
+            self.maintenance_at = None
+
+    def _maintenance_now(self):
+        """The announced maintenance is about now: a logout or a refused login is the server's doing."""
+        at = self.maintenance_at
+        return at is not None and self.config.start_game and \
+            -MAINTENANCE_BEFORE_S <= time.time() - at <= MAINTENANCE_AFTER_S
+
+    def _wait_for_server(self):
+        """Wait before the next login try; False when the bot was stopped."""
+        self.status = "Waiting for the server maintenance"
+        return not self._stop.wait(MAINTENANCE_RETRY_S)
+
+    def _keep_trying(self):
+        """After a failed login during the maintenance: False when trying again is no use."""
+        if self.maintenance_since is None:
+            self.maintenance_since = time.monotonic()
+        error = self.start_error
+        if error is None or error.final:
+            self._log("error", "Not logging in again after the server maintenance")
+            return False
+        if time.monotonic() - self.maintenance_since > MAINTENANCE_MAX_S:
+            self._log("error", f"The server is not back after {MAINTENANCE_MAX_S / 3600:g} h; press Start to log in")
+            return False
+        if error.no_screen:
+            # Neither a login screen nor a login for minutes: this game does not come back by itself.
+            pid = GameStarter._game_pid()
+            if pid is not None:
+                self._log("info", "The game shows no login screen; closing it for the next try")
+                window.end_process(pid)
+                self._wait_game_gone(60)
+        return True
+
+    def _server_back(self):
+        """Logged in: the maintenance is over. A later logout is a login elsewhere again."""
+        if self.maintenance_since is None:
+            return
+        self._log("info", f"Logged in again after the server maintenance "
+                          f"({(time.monotonic() - self.maintenance_since) / 60:.0f} min)")
+        self.maintenance_since = None
+        if self.maintenance_at is not None and time.time() >= self.maintenance_at:
+            self.maintenance_done = self.maintenance_at
+            self.maintenance_at = None
+
     def _check_logged_out(self):
-        """Every LOGOUT_CHECK_S, running or paused: a login screen on the game means it was logged out (most likely a
-        login elsewhere, e.g. the user's, 2026-12-01). The bot stops and does not log in again, which would throw
-        that other login out. True when it stopped."""
+        """Every LOGOUT_CHECK_S, running or paused: a login screen on the game means it was logged out. At the time of
+        an announced server maintenance the bot logs in again when the server is back (user, 2026-12-23: the server
+        logs everyone out safely, also on a planet). Any other logout is most likely a login elsewhere (the user's,
+        2026-12-01): the bot stops and does not log in again, which would throw that login out. True when it
+        stopped."""
         now = time.monotonic()
         if now - getattr(self, "logout_checked", 0.0) < LOGOUT_CHECK_S:
             return False
@@ -778,8 +873,13 @@ class Bot(
             self._debug(f"login screen check failed: {error}")
             return False
         if not screen:
+            self._note_maintenance()
             return False
         self._snapshot("logged-out")
+        if self._maintenance_now():
+            self._log("info", f"Logged out by the server maintenance (the game shows {screen}); logging in again when "
+                              f"the server is back")
+            raise ServerMaintenance()
         self._log("error", f"The game was logged out (it shows {screen}; a login elsewhere?). Stopped without logging "
                            f"in again; press Start to log in")
         self.stop()
@@ -789,7 +889,7 @@ class Bot(
         """A pause the bot made itself keeps the game looked after (2026-11-27: paused at 11:18 after a failed rescue,
         the planned restart never came and the game crashed at 13:53; the paused bot did not notice and sat ~2.5 h
         without a game). Every CRASH_CHECK_S: a closed game ends the run (_run starts it again), and a game up past
-        GAME_RESTART_LATEST_H is restarted when not in combat. A pause by the user is left alone."""
+        restart_after_h + GAME_RESTART_GRACE_H is restarted when not in combat. A pause by the user is left alone."""
         if getattr(self, "user_paused", False):
             return
         now = time.monotonic()

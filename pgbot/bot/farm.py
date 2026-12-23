@@ -813,12 +813,14 @@ class FarmMixin:
         planet = assets.display_name(world.current_planet)
         levels = self.seek.get("levels")
         exact = self.seek.get("exact", True)
-        areas, dropped = [], []
+        areas, dropped, unlisted = [], [], []
         for name in self.seek["names"] + self.seek.get("spawners", []):
             # Site levels first (the overlays' level labels); none at the sought levels (a misread, or a level the
             # site does not show) -> all areas, and the learned sightings below decide (user, 2026-11-20).
             own = [a for a in (myzen.enemy_areas(planet, [name], levels) or myzen.enemy_areas(planet, [name]))
                    if a not in areas]
+            if not own and name in self.seek["names"] and not myzen.enemy_areas(planet, [name]):
+                unlisted.append(name)
             if not own or not levels:
                 areas += own
                 continue
@@ -840,6 +842,24 @@ class FarmMixin:
         quiet = self.patrol_key == (world.planet_map, "areas", tuple(self.seek["names"]))
         if dropped and not quiet:
             self._debug(f"patrol: {len(dropped)} spawn areas left out, only other levels seen there: {dropped}")
+        # Sought enemies the site has no spawns for, next to others it has: their places from the bot's own sightings.
+        # Baumar, 2026-12-22: the patrol went only to the one R39 Harvester spot, the Menders (no spawns on the site)
+        # for the other blueprint were met by chance. (Nothing on the site at all: _patrol's own fallback.)
+        learned = []
+        for name in unlisted if areas else []:
+            spots = []
+            for x, y, _ in self._learn(lambda l: l.places_of(world.planet_map, lambda e: self._seek_etype(e) and
+                                       myzen.enemy_matches(e.rpartition("|")[0], None, [name], exact=exact))) or []:
+                if len(spots) < LEARNED_AREAS_MAX and all(math.hypot(x - ax, y - ay) > LEARNED_AREA_GAP
+                                                          for ax, ay in spots):
+                    spots.append((x, y))
+            learned += spots
+            if spots and not quiet:
+                self._debug(f"patrol: no site spawn areas of {name}; {len(spots)} learned places added: {spots}")
+        if learned:
+            # No focus: the site's spawn values know nothing about these places and would leave them out again.
+            self.seek_focus = None
+            return areas + learned
         if focus and self.seek.get("wants"):
             focused = myzen.focus_areas(planet, self.seek["wants"], areas)
             if focused and len(focused) < len(areas):

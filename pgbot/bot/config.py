@@ -58,6 +58,11 @@ class Config:
                                      "remembers (Remember me must be on).")
     restart_after_crash: bool = _setting(True, "Start the game again after a crash", "Game start",
                                          hint="At most 3 times an hour.")
+    restart_after_h: float = _setting(4.0, "Restart the game after", "Game start", "h", 0, 24, 0.5,
+                                      hint="The game's memory grows until it crashes, usually after 5-7 h. After this "
+                                           "time it is restarted at the next stay in orbit; half an hour later the "
+                                           "bot flies to orbit for it. 0: no planned restart. Needs both options "
+                                           "above.")
     pilot_row: int = _setting(1, "Pilot to log in", "Game start", "", 1, 10, 1,
                               hint="Its row in the game's pilot list (1 = top).")
     # Area.

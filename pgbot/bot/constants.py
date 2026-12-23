@@ -272,12 +272,18 @@ FAR_ATTACKER_IGNORE_S = 60.0
 FAR_ATTACKER_APPROACH_S = 5.0  # ... or only this long if it is not coming any closer  # ... then left alone this long unless it comes within range
 MAX_RESTARTS_PER_HOUR = 3  # game restarts after crashes
 # Planned game restart (user, 2026-11-20): the client's memory grows ~160 MB/h and it crashes at ~1.45 GB after 5-7 h
-# (memtrack.log; crashes 2026-11-19 04:21, 2026-11-20 05:19 and 21:18). From GAME_RESTART_AFTER_H of game uptime the
-# game is restarted at the next stay in orbit; from GAME_RESTART_LATEST_H the ship goes to orbit for it.
-GAME_RESTART_AFTER_H = 4.0
-GAME_RESTART_LATEST_H = 4.5
+# (memtrack.log; crashes 2026-11-19 04:21, 2026-11-20 05:19 and 21:18). From the setting restart_after_h of game
+# uptime (0: never) the game is restarted at the next stay in orbit; this much later the ship goes to orbit for it.
+GAME_RESTART_GRACE_H = 0.5
 CRASH_CHECK_S = 5.0  # how often the bot looks for the game's crash message box (window.crash_dialog)
 LOGOUT_CHECK_S = 20.0  # how often the bot checks the screen for a login screen (logged out: core._check_logged_out)
+# Server maintenance (game/maintenance.py): a logout this close to the announced time is the server going down, not a
+# login elsewhere. The server moves the announced time by 1-2 min meanwhile and went down 0:25 to 2:45 before it
+# (December 2026: 4 Wednesdays, always about 05:31:05).
+MAINTENANCE_BEFORE_S = 300.0
+MAINTENANCE_AFTER_S = 300.0
+MAINTENANCE_RETRY_S = 60.0        # wait between two tries to log in again
+MAINTENANCE_MAX_S = 3 * 3600.0    # give up when the server is not back after this long
 CRASH_EXIT_WAIT_S = 15.0  # after ending the crashed game, how long its process may take to go
 # Taking off to another planet (_leave_planet): the game allows it only a few seconds after the last fight (user).
 LEAVE_CALM_S = 6.0          # nothing fought the ship for this long before F5
@@ -365,6 +371,7 @@ STASH_RESTARTS_MAX = 3
 STASH_LOST_MAX = 5         # times no place was reachable for one stash before the bot stops
 IGNORE_LIST_MODES = ("patrol", "park", "wander")  # the ignore list holds fully only in these modes
 LEARNED_AREAS_MAX = 12  # patrol points from learned places of the sought enemies (no site spawn areas)
+LEARNED_AREA_GAP = 10000  # learned places of an enemy without site spawns are patrolled this far apart
 SEEK_TARGET_MAX = 12000  # seek modes: sought enemies further than this are left to the patrol
 MAX_SAVED_PARTS = 1000  # saved blueprint part counts above this are no counts (999 = complete, parts not known)
 AREA_LEVEL_RADIUS = 16000  # seek patrol: learned sightings this close to a site spawn area belong to it

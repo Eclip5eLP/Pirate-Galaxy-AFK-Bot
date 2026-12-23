@@ -36,7 +36,11 @@ PILOT_RANK_TOLERANCE = 5     # a logged-in rank this far from the last run's is 
 
 
 class StartFailed(Exception):
-    pass
+    """final: trying again will not help (a blocked account); no_screen: the game showed no login screen."""
+
+    def __init__(self, text, final=False, no_screen=False):
+        super().__init__(text)
+        self.final, self.no_screen = final, no_screen
 
 
 LOGIN_SCREENS = (("PilotSelectionWindow", "the pilot list"), ("LoginWindow", "the login form"),
@@ -152,19 +156,20 @@ class GameStarter:
         if self.stop.wait(seconds):
             raise StartFailed("stopped")
 
-    def start(self):
-        """Starts the game and logs in. Returns the game's process id; raises StartFailed."""
+    def start(self, logged_out=False):
+        """Starts the game and logs in. Returns the game's process id; raises StartFailed. logged_out: the open game
+        is known to be logged out, whatever its memory says (the old session stays there), so never take it over."""
         try:
-            return self._start()
+            return self._start(logged_out)
         finally:
             self._close()
 
-    def _start(self):
+    def _start(self, logged_out=False):
         pid = self._game_pid()
         if pid:
             # Server mode keeps the game when only the bot restarts (tools/server/session.sh): logged in, the bot takes
             # it over; still at the login screen or the pilot list, it logs in from there.
-            world = self.read_world(pid)
+            world = None if logged_out else self.read_world(pid)
             if world is not None and world.zone in ("planet", "orbit", "hangar", "starmap") and \
                     (world.hitpoints or world.dead) and self._screen(pid) is None:
                 self._check_pilot(world)
@@ -244,13 +249,16 @@ class GameStarter:
                     self.log("info", f"Game started and logged in ({time.monotonic() - started:.0f} s)")
                     return pid
             if time.monotonic() - started > LOGIN_TIMEOUT_S:
+                screen = self._screen(pid)
                 raise StartFailed(f"login did not finish in {LOGIN_TIMEOUT_S} s (the game shows "
-                                  f"{self._screen(pid) or 'no login screen'})")
+                                  f"{screen or 'no login screen'})", no_screen=screen is None)
             if time.monotonic() - last_click < CLICK_GAP_S:
                 self._sleep(0.3)
                 continue
             ui = self._ui(pid)
             try:
+                if ui is not None:
+                    self._check_refused(ui, inp)
                 button, what, rows_seen = self._login_step(ui, rows_seen) if ui is not None else (None, None, None)
             except StartFailed:
                 raise
@@ -279,6 +287,21 @@ class GameStarter:
             self.debug(f"start: clicking {what} ({button.name}) at {button.centre}")
             inp.click(*button.centre)  # marks the game active itself (once per window)
             last_click = time.monotonic()
+
+    def _check_refused(self, ui, inp):
+        """Raises StartFailed with the server's words when the game shows its login error box (loginerrormessage.layout,
+        class_1454.method_7164: maintenance, timeout, wrong password, blocked). Its right button closes it and brings
+        the login form back; on a blocked account that button opens the support page, so it is left alone."""
+        button = next(iter(ui.find_end("LoginErrorContactSupportButton")), None)
+        if button is None:
+            return
+        text = " ".join(" ".join(w.caption for w in ui.find_end("LoginErrorText")).split()) or "no text"
+        label = button.caption
+        if any(word in label.lower() for word in ("support", "conduct", "rules")):
+            raise StartFailed(f"the login was refused: {text}", final=True)
+        self.debug(f"start: closing the login error box ({label!r}) at {button.centre}")
+        inp.click(*button.centre)
+        raise StartFailed(f"the login was refused: {text}")
 
     def _login_step(self, ui, rows_seen):
         """(button to click, which, pilot rows seen) for the login screen shown; (None, None, rows) when nothing is to

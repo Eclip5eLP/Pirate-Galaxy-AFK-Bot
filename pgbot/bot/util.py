@@ -85,8 +85,13 @@ class StopBot(Exception):
 
 
 class GameRestart(Exception):
-    """Planned game restart (uptime, see GAME_RESTART_AFTER_H): raised in orbit, the run ends and the game starts
+    """Planned game restart (uptime, see restart_after_h): raised in orbit, the run ends and the game starts
     again."""
+
+
+class ServerMaintenance(Exception):
+    """Logged out by the announced server maintenance: the run ends and the bot logs in again once the server is
+    back."""
 
 
 class GameCrashed(Exception):

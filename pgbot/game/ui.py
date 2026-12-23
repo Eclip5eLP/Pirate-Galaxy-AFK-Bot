@@ -12,7 +12,9 @@ Found 2026-12-14 (client controller com/splitscreen/switch, MyGui.dll of build 1
   shown = byte +0x34 (ICroppedRectangle::isShow is `mov al,[ecx+34h]`) and byte +0x11e for the parents
   (Widget::_isInheritedShow is `mov al,[ecx+11Eh]`), as the mod loader checks it; name std::string at +0x130
   (length +0x140, capacity +0x144: inline up to 15 characters, else a pointer).
-- Caption: the text object at +0x110 holds a pointer to the UTF-16 text at +0x64, with colour codes ("#FFFFFF45").
+- Caption: the text object at +0x110 holds a UTF-16 std::wstring at +0x64, with colour codes ("#FFFFFF45"): length +0x74,
+  capacity +0x78, up to 7 characters inline, else a pointer. (Until 2026-12-22 always read as a pointer: the landing
+  card "Earth" read as empty, "Earth (in unrest)" did not. A text that was longer once keeps its pointer.)
   Some buttons have none readable (message box buttons, some list entries): those are told apart by place.
 Widgets created per instance (pilot rows, gate rows, drone slots, toasts) carry a prefix before the layout name; they
 are found by walking the tree and matching the name's end.
@@ -40,6 +42,7 @@ INPUT_MANAGER = 0x130C14
 KEY_FOCUS = 0x14
 MAX_CHILDREN = 500
 MAX_TEXT = 600
+MAX_CAPACITY = 1 << 20  # more is no text length: a widget without a text part
 COLOUR = re.compile(r"#[0-9A-Fa-f]{6}")
 
 
@@ -240,16 +243,18 @@ class Ui:
     def _caption(self, native):
         try:
             text_object = self.process.u32(native + CAPTION)
-            where = self.process.u32(text_object + CAPTION_TEXT) if text_object else 0
-            if not where:
+            if not text_object:
                 return ""
-            data = self.process.read(where, MAX_TEXT * 2)
+            data = self.process.read(text_object + CAPTION_TEXT, 0x18)
+            length, capacity = struct.unpack_from("<2I", data, 0x10)
+            if not 0 < length <= capacity or capacity > MAX_CAPACITY:
+                return ""  # no text, or a widget without a text part
+            length = min(length, MAX_TEXT)
+            if capacity > 7:
+                data = self.process.read(struct.unpack_from("<I", data)[0], length * 2)
         except Exception:
             return ""
-        end = 0
-        while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
-            end += 2
-        text = data[:end].decode("utf-16-le", "replace")
+        text = data[:length * 2].decode("utf-16-le", "replace").split("\0", 1)[0]
         # Widgets without a text part point elsewhere: such "text" has control characters or CJK-range code units
         # (ExplorePlanetTitle read as 촶ɀ...); real captions never do.
         if any(not c.isprintable() and c not in "\n\r\t" or ord(c) >= 0x2E80 for c in text):

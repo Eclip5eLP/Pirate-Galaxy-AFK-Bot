@@ -47,7 +47,10 @@ class ModesMixin:
         said = None
         for attempt in range(3):
             said = self._close_message() or said
-            self._key("F6")
+            # F6 with the window already open (left by a pause, or a click that did not take) lands on the zone visited
+            # last, whichever that is (client class_1089.method_5865; 2026-12-22 15:19): its card is clicked instead.
+            if not card_name or self.ui.find("ZoneSelectionWindow") is None:
+                self._key("F6")
             deadline = time.monotonic() + LANDING_WAIT_S
             clicked = False
             while time.monotonic() < deadline:
